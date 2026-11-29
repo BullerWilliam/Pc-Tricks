@@ -1718,6 +1718,27 @@ function New-ExeRunnerScript {
     $entryPointBase64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Package.EntryPoint))
     $template = @'
 $ErrorActionPreference = 'Stop'
+function ConvertTo-WindowsCommandLineArgument {
+    param([AllowEmptyString()][string] $Value)
+    if ($Value.Length -gt 0 -and $Value -notmatch '[\s"]') { return $Value }
+    $builder = New-Object System.Text.StringBuilder
+    [void]$builder.Append('"')
+    $backslashes = 0
+    foreach ($character in $Value.ToCharArray()) {
+        if ($character -eq [char]92) { $backslashes++; continue }
+        if ($character -eq [char]34) {
+            [void]$builder.Append(('\' * (2 * $backslashes + 1)))
+            [void]$builder.Append([char]34)
+        } else {
+            [void]$builder.Append(('\' * $backslashes))
+            [void]$builder.Append($character)
+        }
+        $backslashes = 0
+    }
+    [void]$builder.Append(('\' * (2 * $backslashes)))
+    [void]$builder.Append('"')
+    return $builder.ToString()
+}
 Add-Type -AssemblyName System.IO.Compression
 $packageHash = '__PACKAGE_HASH__'
 $expectedExeHash = '__EXE_HASH__'
