@@ -8,6 +8,116 @@ function Get-TranslatedArgument {
     }
     return $script:TranslatedArguments[$Index]
 }
+function Get-TranslatedStringCharacter {
+    param([string] $Value, [int] $Index)
+    if ($Index -lt 0 -or $Index -ge $Value.Length) {
+        throw (New-Object System.IndexOutOfRangeException)
+    }
+    return [int][char]$Value[$Index]
+}
+function Get-TranslatedStringArrayLength {
+    param([string[]] $Array)
+    if ($null -eq $Array) { throw (New-Object System.NullReferenceException) }
+    return $Array.Length
+}
+function Get-TranslatedStringArrayItem {
+    param([string[]] $Array, [int] $Index)
+    if ($null -eq $Array) { throw (New-Object System.NullReferenceException) }
+    if ($Index -lt 0 -or $Index -ge $Array.Length) { throw (New-Object System.IndexOutOfRangeException) }
+    return $Array[$Index]
+}
+function Set-TranslatedStringArrayItem {
+    param([string[]] $Array, [int] $Index, [AllowNull()][string] $Value)
+    if ($null -eq $Array) { throw (New-Object System.NullReferenceException) }
+    if ($Index -lt 0 -or $Index -ge $Array.Length) { throw (New-Object System.IndexOutOfRangeException) }
+    [void]($Array[$Index] = $Value)
+}
+function Get-TranslatedCharArrayItem {
+    param([char[]] $Array, [int] $Index)
+    if ($null -eq $Array) { throw (New-Object System.NullReferenceException) }
+    if ($Index -lt 0 -or $Index -ge $Array.Length) { throw (New-Object System.IndexOutOfRangeException) }
+    return [int][char]$Array[$Index]
+}
+function Get-TranslatedObjectArrayItem {
+    param([object[]] $Array, [int] $Index)
+    if ($null -eq $Array) { throw (New-Object System.NullReferenceException) }
+    if ($Index -lt 0 -or $Index -ge $Array.Length) { throw (New-Object System.IndexOutOfRangeException) }
+    return ,$Array[$Index]
+}
+function Set-TranslatedObjectArrayItem {
+    param([object[]] $Array, [int] $Index, [object] $Value)
+    if ($null -eq $Array) { throw (New-Object System.NullReferenceException) }
+    if ($Index -lt 0 -or $Index -ge $Array.Length) { throw (New-Object System.IndexOutOfRangeException) }
+    [void]($Array[$Index] = $Value)
+}
+function Get-TranslatedInt32ArrayItem {
+    param([int[]] $Array, [int] $Index)
+    if ($null -eq $Array) { throw (New-Object System.NullReferenceException) }
+    if ($Index -lt 0 -or $Index -ge $Array.Length) { throw (New-Object System.IndexOutOfRangeException) }
+    return [int]$Array[$Index]
+}
+function Set-TranslatedInt32ArrayItem {
+    param([int[]] $Array, [int] $Index, [int] $Value)
+    if ($null -eq $Array) { throw (New-Object System.NullReferenceException) }
+    if ($Index -lt 0 -or $Index -ge $Array.Length) { throw (New-Object System.IndexOutOfRangeException) }
+    [void]($Array[$Index] = $Value)
+}
+function Get-TranslatedInt64ArrayItem {
+    param([long[]] $Array, [int] $Index)
+    if ($null -eq $Array) { throw (New-Object System.NullReferenceException) }
+    if ($Index -lt 0 -or $Index -ge $Array.Length) { throw (New-Object System.IndexOutOfRangeException) }
+    return [long]$Array[$Index]
+}
+function Set-TranslatedInt64ArrayItem {
+    param([long[]] $Array, [int] $Index, [long] $Value)
+    if ($null -eq $Array) { throw (New-Object System.NullReferenceException) }
+    if ($Index -lt 0 -or $Index -ge $Array.Length) { throw (New-Object System.IndexOutOfRangeException) }
+    [void]($Array[$Index] = $Value)
+}
+function Get-TranslatedBooleanArrayItem {
+    param([bool[]] $Array, [int] $Index)
+    if ($null -eq $Array) { throw (New-Object System.NullReferenceException) }
+    if ($Index -lt 0 -or $Index -ge $Array.Length) { throw (New-Object System.IndexOutOfRangeException) }
+    return [bool]$Array[$Index]
+}
+function Set-TranslatedBooleanArrayItem {
+    param([bool[]] $Array, [int] $Index, [bool] $Value)
+    if ($null -eq $Array) { throw (New-Object System.NullReferenceException) }
+    if ($Index -lt 0 -or $Index -ge $Array.Length) { throw (New-Object System.IndexOutOfRangeException) }
+    [void]($Array[$Index] = $Value)
+}
+function Get-TranslatedByteArrayItem {
+    param([byte[]] $Array, [int] $Index)
+    if ($null -eq $Array) { throw (New-Object System.NullReferenceException) }
+    if ($Index -lt 0 -or $Index -ge $Array.Length) { throw (New-Object System.IndexOutOfRangeException) }
+    return [int]$Array[$Index]
+}
+function Set-TranslatedByteArrayItem {
+    param([byte[]] $Array, [int] $Index, [byte] $Value)
+    if ($null -eq $Array) { throw (New-Object System.NullReferenceException) }
+    if ($Index -lt 0 -or $Index -ge $Array.Length) { throw (New-Object System.IndexOutOfRangeException) }
+    [void]($Array[$Index] = $Value)
+}
+function Convert-IlByte {
+    param([long] $Value)
+    return [byte]($Value -band 255)
+}
+function Get-TranslatedInt16ArrayItem {
+    param([int16[]] $Array, [int] $Index)
+    if ($null -eq $Array) { throw (New-Object System.NullReferenceException) }
+    if ($Index -lt 0 -or $Index -ge $Array.Length) { throw (New-Object System.IndexOutOfRangeException) }
+    return [int]$Array[$Index]
+}
+function Set-TranslatedInt16ArrayItem {
+    param([int16[]] $Array, [int] $Index, [int16] $Value)
+    if ($null -eq $Array) { throw (New-Object System.NullReferenceException) }
+    if ($Index -lt 0 -or $Index -ge $Array.Length) { throw (New-Object System.IndexOutOfRangeException) }
+    [void]($Array[$Index] = $Value)
+}
+function Convert-IlInt16 {
+    param([long] $Value)
+    return [BitConverter]::ToInt16([BitConverter]::GetBytes([int]$Value), 0)
+}
 function Convert-IlInt32 {
     param([long] $Value)
     return [BitConverter]::ToInt32([BitConverter]::GetBytes($Value), 0)
@@ -47,7 +157,12 @@ function Invoke-IlInt32Remainder {
     if ($Right -eq 0) { throw 'Attempted to calculate a remainder by zero.' }
     return ($Left % $Right)
 }
-$script:TranslatedTemporary0 = ([string]((Get-TranslatedArgument -Index (0)))).Split([char[]]@([char]44), [StringSplitOptions]1)
-[Console]::WriteLine(([string]($script:TranslatedTemporary0)[[int](0)]))
-[Console]::WriteLine(([string]((Get-TranslatedArgument -Index (0)))).TrimStart([char[]]@([char]120)))
+$script:TranslatedHelperArray0 = [Array]::CreateInstance([int16], [int](3))
+Set-TranslatedInt16ArrayItem -Array ([int16[]]($script:TranslatedHelperArray0)) -Index ([int](0)) -Value ([int16](Convert-IlInt16 -Value ([long](1))))
+Set-TranslatedInt16ArrayItem -Array ([int16[]]($script:TranslatedHelperArray0)) -Index ([int](1)) -Value ([int16](Convert-IlInt16 -Value ([long](32767))))
+Set-TranslatedInt16ArrayItem -Array ([int16[]]($script:TranslatedHelperArray0)) -Index ([int](2)) -Value ([int16](Convert-IlInt16 -Value ([long](-3))))
+$script:TranslatedLocal0 = $script:TranslatedHelperArray0
+[Console]::WriteLine((Convert-IlInt32 (([long]((Convert-IlInt32 (([long]((Get-TranslatedInt16ArrayItem -Array ([int16[]]($script:TranslatedLocal0)) -Index ([int](0))))) + ([long]((Get-TranslatedInt16ArrayItem -Array ([int16[]]($script:TranslatedLocal0)) -Index ([int](1))))))))) + ([long]((Get-TranslatedInt16ArrayItem -Array ([int16[]]($script:TranslatedLocal0)) -Index ([int](2))))))))
+[Console]::WriteLine((Get-TranslatedInt16ArrayItem -Array ([int16[]]($script:TranslatedLocal0)) -Index ([int](2))))
+[Console]::WriteLine(([int16[]]($script:TranslatedLocal0)).Length)
 exit [int]0

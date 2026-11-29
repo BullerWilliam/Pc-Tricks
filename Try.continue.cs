@@ -1,0 +1,1 @@
+using System; public static class Program { public static int Main(string[] args) { int value = int.Parse(args[0]); while (value > 0) { value--; if (value == 2) continue; Console.WriteLine(value); } return 0; } }

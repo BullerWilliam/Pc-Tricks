@@ -1,0 +1,1 @@
+using System; public static class Program { static short[] Build() { short[] result = new short[3]; result[0] = 1; result[1] = short.MaxValue; result[2] = -3; return result; } public static int Main() { short[] values = Build(); Console.WriteLine(values[0] + values[1] + values[2]); Console.WriteLine(values[2]); Console.WriteLine(values.Length); return 0; } }

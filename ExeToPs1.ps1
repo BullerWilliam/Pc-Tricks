@@ -3,6 +3,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0, ValueFromRemainingArguments = $true)]
+    [Alias('ExePath', 'InputPath')]
     [string[]] $Path
 )
 
@@ -68,6 +69,7 @@ function Get-DirectValueExpression {
     param([Parameter(Mandatory = $true)] $Value)
     switch ($Value.Kind) {
         'String' {
+            if ($null -eq $Value.Value) { return '$null' }
             $base64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$Value.Value))
             return "[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$base64'))"
         }
@@ -76,12 +78,153 @@ function Get-DirectValueExpression {
         'DynamicInt64' { return [string]$Value.Value }
         'DynamicUInt64' { return [string]$Value.Value }
         'DynamicBoolean' { return [string]$Value.Value }
+        'DynamicStringArray' { return [string]$Value.Value }
+        'DynamicObjectArray' { return [string]$Value.Value }
+        'DynamicInt32Array' { return [string]$Value.Value }
+        'DynamicInt64Array' { return [string]$Value.Value }
+        'DynamicBooleanArray' { return [string]$Value.Value }
+        'DynamicByteArray' { return [string]$Value.Value }
+        'DynamicInt16Array' { return [string]$Value.Value }
+        'DynamicUInt16Array' { return [string]$Value.Value }
+        'DynamicSingleArray' { return [string]$Value.Value }
+        'DynamicDoubleArray' { return [string]$Value.Value }
+        'DynamicSingle' { return [string]$Value.Value }
+        'DynamicDouble' { return [string]$Value.Value }
+        'DynamicObject' { return [string]$Value.Value }
+        'DynamicCharArray' { return [string]$Value.Value }
         'Int32' { return [string][int]$Value.Value }
         'Int64' { return [string][long]$Value.Value }
         'UInt64' { return [string][uint64]$Value.Value }
+        'Single' { return "[single]::Parse('$(([single]$Value.Value).ToString('R', [Globalization.CultureInfo]::InvariantCulture))', [Globalization.CultureInfo]::InvariantCulture)" }
+        'Double' { return "[double]::Parse('$(([double]$Value.Value).ToString('R', [Globalization.CultureInfo]::InvariantCulture))', [Globalization.CultureInfo]::InvariantCulture)" }
         'Boolean' { if ($Value.Value) { return '$true' } else { return '$false' } }
         default { throw ('Unsupported direct PowerShell value kind: {0}.' -f $Value.Kind) }
     }
+}
+
+function Get-DirectStringArrayExpression {
+    param([Parameter(Mandatory = $true)] $Value)
+    if ($Value.Kind -ne 'StringArrayLiteral') { throw 'Expected a statically known string array.' }
+    if ($Value.Value.Length -eq 0) { return '[string[]]@()' }
+    $elements = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($element in $Value.Value) {
+        if ($null -eq $element) { $elements.Add('$null'); continue }
+        $base64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$element))
+        $elements.Add("[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$base64'))")
+    }
+    return '[string[]]@({0})' -f ($elements -join ', ')
+}
+
+function Get-DirectCharArrayExpression {
+    param([Parameter(Mandatory = $true)] $Value)
+    if ($Value.Kind -ne 'CharArray') { throw 'Expected a statically known Char array.' }
+    if ($Value.Value.Length -eq 0) { return '[char[]]@()' }
+    $elements = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($element in $Value.Value) { $elements.Add(('[char]{0}' -f [int][char]$element)) }
+    return '[char[]]@({0})' -f ($elements -join ', ')
+}
+
+function Get-ManagedLoopLocalIndexes {
+    param([Parameter(Mandatory = $true)][byte[]] $IL)
+    $opcodeFields = [System.Reflection.Emit.OpCodes].GetFields([Reflection.BindingFlags]::Public -bor [Reflection.BindingFlags]::Static)
+    $opcodeByValue = @{}
+    foreach ($field in $opcodeFields) {
+        $opcode = $field.GetValue($null)
+        $opcodeValue = [BitConverter]::ToUInt16([BitConverter]::GetBytes([int16]$opcode.Value), 0)
+        $opcodeByValue[[string]$opcodeValue] = $opcode
+    }
+
+    $instructions = New-Object 'System.Collections.Generic.List[object]'
+    $branches = New-Object 'System.Collections.Generic.List[object]'
+    $offset = 0
+    while ($offset -lt $IL.Length) {
+        $instructionOffset = $offset
+        $opcodeValue = [int]$IL[$offset]; $offset++
+        if ($opcodeValue -eq 0xfe) {
+            if ($offset -ge $IL.Length) { throw 'Malformed two-byte opcode during loop analysis.' }
+            $opcodeValue = 0xfe00 -bor [int]$IL[$offset]
+            $offset++
+        }
+        if (-not $opcodeByValue.ContainsKey([string]$opcodeValue)) { throw ('Unsupported IL opcode 0x{0:X4} during loop analysis.' -f $opcodeValue) }
+        $opcode = $opcodeByValue[[string]$opcodeValue]
+        $localIndex = -1
+        switch ([string]$opcode.Name) {
+            'stloc.0' { $localIndex = 0 }
+            'stloc.1' { $localIndex = 1 }
+            'stloc.2' { $localIndex = 2 }
+            'stloc.3' { $localIndex = 3 }
+            'stloc.s' {
+                if ($offset -ge $IL.Length) { throw 'Malformed stloc.s during loop analysis.' }
+                $localIndex = [int]$IL[$offset]
+            }
+            'stloc' {
+                if (($offset + 2) -gt $IL.Length) { throw 'Malformed stloc during loop analysis.' }
+                $localIndex = [BitConverter]::ToUInt16($IL, $offset)
+            }
+        }
+        $operandStart = $offset
+        $operandType = [string]$opcode.OperandType
+        switch ($operandType) {
+            'InlineNone' { $operandLength = 0 }
+            { $_ -in @('ShortInlineBrTarget','ShortInlineI','ShortInlineVar') } { $operandLength = 1 }
+            'InlineVar' { $operandLength = 2 }
+            { $_ -in @('InlineI','InlineBrTarget','InlineField','InlineMethod','InlineSig','InlineString','InlineTok','InlineType','ShortInlineR') } { $operandLength = 4 }
+            { $_ -in @('InlineI8','InlineR') } { $operandLength = 8 }
+            'InlineSwitch' {
+                if (($offset + 4) -gt $IL.Length) { throw 'Malformed switch during loop analysis.' }
+                $switchCount = [BitConverter]::ToInt32($IL, $offset)
+                if ($switchCount -lt 0 -or ($offset + 4L + 4L * $switchCount) -gt $IL.Length) { throw 'Malformed switch table during loop analysis.' }
+                $operandLength = 4 + 4 * $switchCount
+            }
+            default { throw ('Unsupported IL operand type {0} during loop analysis.' -f $operandType) }
+        }
+        if (($offset + $operandLength) -gt $IL.Length) { throw 'Malformed IL operand during loop analysis.' }
+        $nextOffset = $offset + $operandLength
+        if ($operandType -eq 'ShortInlineBrTarget') {
+            $delta = [int]$IL[$operandStart]
+            if ($delta -ge 128) { $delta -= 256 }
+            $branches.Add([pscustomobject]@{ Source = $instructionOffset; Target = ($nextOffset + $delta); Name = [string]$opcode.Name; Conditional = ($opcode.FlowControl -eq [System.Reflection.Emit.FlowControl]::Cond_Branch) })
+        } elseif ($operandType -eq 'InlineBrTarget') {
+            $delta = [BitConverter]::ToInt32($IL, $operandStart)
+            $branches.Add([pscustomobject]@{ Source = $instructionOffset; Target = ($nextOffset + $delta); Name = [string]$opcode.Name; Conditional = ($opcode.FlowControl -eq [System.Reflection.Emit.FlowControl]::Cond_Branch) })
+        } elseif ($operandType -eq 'InlineSwitch') {
+            $switchBase = $nextOffset
+            for ($branchIndex = 0; $branchIndex -lt $switchCount; $branchIndex++) {
+                $delta = [BitConverter]::ToInt32($IL, $operandStart + 4 + 4 * $branchIndex)
+                $branches.Add([pscustomobject]@{ Source = $instructionOffset; Target = ($switchBase + $delta); Name = [string]$opcode.Name; Conditional = $true })
+            }
+        }
+        $instructions.Add([pscustomobject]@{ Offset = $instructionOffset; LocalIndex = $localIndex })
+        $offset = $nextOffset
+    }
+
+    $loopLocals = @{}
+    $loopBreakBranches = @{}
+    $loopContinueBranches = @{}
+    foreach ($branch in $branches) {
+        if (-not $branch.Conditional -or $branch.Target -ge $branch.Source) { continue }
+        foreach ($instruction in $instructions) {
+            if ($instruction.Offset -ge $branch.Target -and $instruction.Offset -lt $branch.Source -and $instruction.LocalIndex -ge 0) {
+                $loopLocals[[string]$instruction.LocalIndex] = $true
+            }
+        }
+        foreach ($candidate in $branches) {
+            if ($candidate.Source -gt $branch.Target -and $candidate.Source -lt $branch.Source -and $candidate.Target -gt $branch.Source) {
+                $loopBreakBranches[[string]$candidate.Source] = $true
+            }
+            if ($candidate.Name -in @('br','br.s') -and $candidate.Source -gt $branch.Target -and $candidate.Source -lt $branch.Source -and $candidate.Target -gt $candidate.Source -and $candidate.Target -le $branch.Source) {
+                $targetsLoopTest = $false
+                foreach ($preTestBranch in $branches) {
+                    if ($preTestBranch.Name -in @('br','br.s') -and $preTestBranch.Source -lt $branch.Target -and $preTestBranch.Target -eq $candidate.Target -and $preTestBranch.Target -le $branch.Source) {
+                        $targetsLoopTest = $true
+                        break
+                    }
+                }
+                if ($targetsLoopTest) { $loopContinueBranches[[string]$candidate.Source] = $true }
+            }
+        }
+    }
+    return [pscustomobject]@{ LocalIndexes = $loopLocals; BreakBranchOffsets = $loopBreakBranches; ContinueBranchOffsets = $loopContinueBranches }
 }
 
 function ConvertTo-ManagedInt64Wrap {
@@ -94,8 +237,114 @@ function ConvertTo-ManagedInt64Wrap {
     return [BitConverter]::ToInt64($bytes, 0)
 }
 
+function Invoke-DirectFloatingBinary {
+    param(
+        [Parameter(Mandatory = $true)] $Left,
+        [Parameter(Mandatory = $true)] $Right,
+        [Parameter(Mandatory = $true)][ValidateSet('+','-','*','/','%')][string] $Operator
+    )
+    $floatingKinds = @('Single','Double','DynamicSingle','DynamicDouble')
+    if ($Left.Kind -notin $floatingKinds -or $Right.Kind -notin $floatingKinds) {
+        throw ('Unsupported floating-point IL operands: {0}, {1}.' -f $Left.Kind, $Right.Kind)
+    }
+    $isDouble = $Left.Kind -in @('Double','DynamicDouble') -or $Right.Kind -in @('Double','DynamicDouble')
+    $kind = if ($isDouble) { 'Double' } else { 'Single' }
+    if ($Left.Kind -like 'Dynamic*' -or $Right.Kind -like 'Dynamic*') {
+        $leftExpression = Get-DirectValueExpression $Left
+        $rightExpression = Get-DirectValueExpression $Right
+        $expression = "([$kind]($leftExpression) $Operator [$kind]($rightExpression))"
+        if (-not $isDouble) { $expression = "[single]$expression" }
+        return [pscustomobject]@{ Kind = ('Dynamic' + $kind); Value = $expression }
+    }
+    $leftNumber = if ($isDouble) { [double]$Left.Value } else { [single]$Left.Value }
+    $rightNumber = if ($isDouble) { [double]$Right.Value } else { [single]$Right.Value }
+    $result = switch ($Operator) {
+        '+' { $leftNumber + $rightNumber }
+        '-' { $leftNumber - $rightNumber }
+        '*' { $leftNumber * $rightNumber }
+        '/' { $leftNumber / $rightNumber }
+        '%' { $leftNumber % $rightNumber }
+    }
+    if (-not $isDouble) { $result = [single]$result } else { $result = [double]$result }
+    return [pscustomobject]@{ Kind = $kind; Value = $result }
+}
+
 function ConvertTo-DirectLocalValue {
     param([Parameter(Mandatory = $true)] $Value, [Parameter(Mandatory = $true)][string] $TypeName)
+    if ($TypeName -eq 'System.String[]') {
+        if ($Value.Kind -in @('StringArray','StringArrayLiteral','DynamicStringArray')) { return $Value }
+        if ($Value.Kind -eq 'String' -and $null -eq $Value.Value) { return [pscustomobject]@{ Kind = 'DynamicStringArray'; Value = '$null' } }
+        throw ('Unsupported direct conversion to System.String[] from {0}.' -f $Value.Kind)
+    }
+    if ($TypeName -eq 'System.Object[]') {
+        if ($Value.Kind -eq 'DynamicObjectArray') { return $Value }
+        if ($Value.Kind -eq 'String' -and $null -eq $Value.Value) { return [pscustomobject]@{ Kind = 'DynamicObjectArray'; Value = '$null' } }
+        throw ('Unsupported direct conversion to System.Object[] from {0}.' -f $Value.Kind)
+    }
+    if ($TypeName -eq 'System.Int32[]') {
+        if ($Value.Kind -eq 'DynamicInt32Array') { return $Value }
+        if ($Value.Kind -eq 'String' -and $null -eq $Value.Value) { return [pscustomobject]@{ Kind = 'DynamicInt32Array'; Value = '$null' } }
+        throw ('Unsupported direct conversion to System.Int32[] from {0}.' -f $Value.Kind)
+    }
+    if ($TypeName -eq 'System.Int64[]') {
+        if ($Value.Kind -eq 'DynamicInt64Array') { return $Value }
+        if ($Value.Kind -eq 'String' -and $null -eq $Value.Value) { return [pscustomobject]@{ Kind = 'DynamicInt64Array'; Value = '$null' } }
+        throw ('Unsupported direct conversion to System.Int64[] from {0}.' -f $Value.Kind)
+    }
+    if ($TypeName -eq 'System.Boolean[]') {
+        if ($Value.Kind -eq 'DynamicBooleanArray') { return $Value }
+        if ($Value.Kind -eq 'String' -and $null -eq $Value.Value) { return [pscustomobject]@{ Kind = 'DynamicBooleanArray'; Value = '$null' } }
+        throw ('Unsupported direct conversion to System.Boolean[] from {0}.' -f $Value.Kind)
+    }
+    if ($TypeName -eq 'System.Byte[]') {
+        if ($Value.Kind -eq 'DynamicByteArray') { return $Value }
+        if ($Value.Kind -eq 'String' -and $null -eq $Value.Value) { return [pscustomobject]@{ Kind = 'DynamicByteArray'; Value = '$null' } }
+        throw ('Unsupported direct conversion to System.Byte[] from {0}.' -f $Value.Kind)
+    }
+    if ($TypeName -eq 'System.Int16[]') {
+        if ($Value.Kind -eq 'DynamicInt16Array') { return $Value }
+        if ($Value.Kind -eq 'String' -and $null -eq $Value.Value) { return [pscustomobject]@{ Kind = 'DynamicInt16Array'; Value = '$null' } }
+        throw ('Unsupported direct conversion to System.Int16[] from {0}.' -f $Value.Kind)
+    }
+    if ($TypeName -eq 'System.UInt16[]') {
+        if ($Value.Kind -eq 'DynamicUInt16Array') { return $Value }
+        if ($Value.Kind -eq 'String' -and $null -eq $Value.Value) { return [pscustomobject]@{ Kind = 'DynamicUInt16Array'; Value = '$null' } }
+        throw ('Unsupported direct conversion to System.UInt16[] from {0}.' -f $Value.Kind)
+    }
+    if ($TypeName -eq 'System.Single[]') {
+        if ($Value.Kind -eq 'DynamicSingleArray') { return $Value }
+        if ($Value.Kind -eq 'String' -and $null -eq $Value.Value) { return [pscustomobject]@{ Kind = 'DynamicSingleArray'; Value = '$null' } }
+        throw ('Unsupported direct conversion to System.Single[] from {0}.' -f $Value.Kind)
+    }
+    if ($TypeName -eq 'System.Double[]') {
+        if ($Value.Kind -eq 'DynamicDoubleArray') { return $Value }
+        if ($Value.Kind -eq 'String' -and $null -eq $Value.Value) { return [pscustomobject]@{ Kind = 'DynamicDoubleArray'; Value = '$null' } }
+        throw ('Unsupported direct conversion to System.Double[] from {0}.' -f $Value.Kind)
+    }
+    if ($TypeName -eq 'System.Int16') {
+        if ($Value.Kind -eq 'Int32') { return [pscustomobject]@{ Kind = 'Int32'; Value = [BitConverter]::ToInt16([BitConverter]::GetBytes([int]$Value.Value), 0) } }
+        if ($Value.Kind -eq 'DynamicInt32') { return [pscustomobject]@{ Kind = 'DynamicInt32'; Value = "(Convert-IlInt16 -Value ([long]($($Value.Value))))" } }
+        throw ('Unsupported direct conversion to System.Int16 from {0}.' -f $Value.Kind)
+    }
+    if ($TypeName -eq 'System.UInt16') {
+        if ($Value.Kind -eq 'Int32') { return [pscustomobject]@{ Kind = 'Int32'; Value = ([int]$Value.Value -band 65535) } }
+        if ($Value.Kind -eq 'DynamicInt32') { return [pscustomobject]@{ Kind = 'DynamicInt32'; Value = "([int](Convert-IlUInt16 -Value ([long]($($Value.Value)))))" } }
+        throw ('Unsupported direct conversion to System.UInt16 from {0}.' -f $Value.Kind)
+    }
+    if ($TypeName -eq 'System.Single') {
+        if ($Value.Kind -in @('Single','DynamicSingle')) { return $Value }
+        throw ('Unsupported direct conversion to System.Single from {0}.' -f $Value.Kind)
+    }
+    if ($TypeName -eq 'System.Double') {
+        if ($Value.Kind -in @('Double','DynamicDouble')) { return $Value }
+        throw ('Unsupported direct conversion to System.Double from {0}.' -f $Value.Kind)
+    }
+    if ($TypeName -eq 'System.Char[]') {
+        if ($Value.Kind -in @('CharArray','DynamicCharArray')) { return $Value }
+        if ($Value.Kind -eq 'String' -and $null -eq $Value.Value) { return [pscustomobject]@{ Kind = 'DynamicCharArray'; Value = '$null' } }
+        throw ('Unsupported direct conversion to System.Char[] from {0}.' -f $Value.Kind)
+    }
+    if ($TypeName -eq 'System.StringComparison') { return $Value }
     if ($TypeName -eq 'System.UInt64') {
         if ($Value.Kind -eq 'UInt64' -or $Value.Kind -eq 'DynamicUInt64') { return $Value }
         if ($Value.Kind -eq 'Int32' -or $Value.Kind -eq 'Int64') {
@@ -109,8 +358,1078 @@ function ConvertTo-DirectLocalValue {
     return $Value
 }
 
+function Set-DirectLocalValue {
+    param(
+        [Parameter(Mandatory = $true)] $Value,
+        [Parameter(Mandatory = $true)][string] $TypeName,
+        [Parameter(Mandatory = $true)][int] $Index,
+        [Parameter(Mandatory = $true)] $Commands,
+        [Parameter(Mandatory = $true)] $RuntimeLoopLocals
+    )
+    $converted = ConvertTo-DirectLocalValue $Value $TypeName
+    $isRuntimeLoopLocal = $RuntimeLoopLocals.ContainsKey([string]$Index)
+    if ($converted.Kind -like 'Dynamic*' -or $isRuntimeLoopLocal) {
+        $variableName = '$script:TranslatedLocal{0}' -f $Index
+        if ($converted.Kind -like 'Dynamic*') {
+            $runtimeKind = $converted.Kind
+            $expression = [string]$converted.Value
+        } else {
+            $runtimeKind = switch ($converted.Kind) {
+                'Int32' { 'DynamicInt32' }
+                'Int64' { 'DynamicInt64' }
+                'UInt64' { 'DynamicUInt64' }
+                'Single' { 'DynamicSingle' }
+                'Double' { 'DynamicDouble' }
+                'String' { 'DynamicString' }
+                'Boolean' { 'DynamicBoolean' }
+                'StringArray' { 'DynamicStringArray' }
+                'StringArrayLiteral' { 'DynamicStringArray' }
+                'DynamicObjectArray' { 'DynamicObjectArray' }
+                'DynamicInt32Array' { 'DynamicInt32Array' }
+                'DynamicInt64Array' { 'DynamicInt64Array' }
+                'DynamicBooleanArray' { 'DynamicBooleanArray' }
+                'DynamicByteArray' { 'DynamicByteArray' }
+                'DynamicInt16Array' { 'DynamicInt16Array' }
+                'DynamicUInt16Array' { 'DynamicUInt16Array' }
+                'DynamicSingleArray' { 'DynamicSingleArray' }
+                'DynamicDoubleArray' { 'DynamicDoubleArray' }
+                'CharArray' { 'DynamicCharArray' }
+                default { throw ('Unsupported runtime loop local kind: {0}.' -f $converted.Kind) }
+            }
+            if ($converted.Kind -eq 'StringArray') { $expression = '$script:TranslatedArguments' }
+            elseif ($converted.Kind -eq 'StringArrayLiteral') { $expression = Get-DirectStringArrayExpression $converted }
+            elseif ($converted.Kind -eq 'CharArray') { $expression = Get-DirectCharArrayExpression $converted }
+            else { $expression = Get-DirectValueExpression $converted }
+        }
+        $Commands.Add("$variableName = $expression")
+        return [pscustomobject]@{ Kind = $runtimeKind; Value = $variableName }
+    }
+    return $converted
+}
+
+function Convert-ManagedStaticHelperCall {
+    param(
+        [Parameter(Mandatory = $true)] $Method,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]] $Arguments,
+        [Parameter(Mandatory = $true)] $Commands,
+        [int] $Depth = 0,
+        [int] $StartOffset = 0,
+        [object[]] $InitialStack,
+        [object[]] $InitialLocals
+    )
+    if ($Depth -gt 32) { throw 'Static helper inlining exceeded 32 nested calls.' }
+    $body = $Method.GetMethodBody()
+    if (-not $Method.IsStatic -or $Method.ContainsGenericParameters -or $null -eq $body) {
+        throw 'Unsupported helper method shape; only static, nongeneric methods with readable IL can be inlined.'
+    }
+    $parameters = @($Method.GetParameters())
+    if ($parameters.Count -ne $Arguments.Count) { throw 'Malformed IL helper call argument count.' }
+    foreach ($parameterIndex in 0..([Math]::Max(0, $parameters.Count - 1))) {
+        if ($parameters.Count -eq 0) { break }
+        $typeName = $parameters[$parameterIndex].ParameterType.FullName
+        if ($typeName -eq 'System.Boolean') {
+            if ($Arguments[$parameterIndex].Kind -eq 'Int32') {
+                $Arguments[$parameterIndex] = [pscustomobject]@{ Kind = 'Boolean'; Value = ([int]$Arguments[$parameterIndex].Value -ne 0) }
+            } elseif ($Arguments[$parameterIndex].Kind -eq 'DynamicInt32') {
+                $Arguments[$parameterIndex] = [pscustomobject]@{ Kind = 'DynamicBoolean'; Value = "([bool]($($Arguments[$parameterIndex].Value)))" }
+            }
+        }
+        $acceptedKinds = switch ($typeName) {
+            'System.Int32' { @('Int32','DynamicInt32') }
+            'System.Int16' { @('Int32','DynamicInt32') }
+            'System.UInt16' { @('Int32','DynamicInt32') }
+            'System.Single' { @('Single','DynamicSingle') }
+            'System.Double' { @('Double','DynamicDouble') }
+            'System.StringComparison' { @('Int32','DynamicInt32') }
+            'System.Int64' { @('Int64','DynamicInt64') }
+            'System.String' { @('String','DynamicString') }
+            'System.String[]' { @('StringArray','StringArrayLiteral','DynamicStringArray') }
+            'System.Object[]' { @('DynamicObjectArray') }
+            'System.Int32[]' { @('DynamicInt32Array') }
+            'System.Int64[]' { @('DynamicInt64Array') }
+            'System.Boolean[]' { @('DynamicBooleanArray') }
+            'System.Byte[]' { @('DynamicByteArray') }
+            'System.Int16[]' { @('DynamicInt16Array') }
+            'System.UInt16[]' { @('DynamicUInt16Array') }
+            'System.Single[]' { @('DynamicSingleArray') }
+            'System.Double[]' { @('DynamicDoubleArray') }
+            'System.Char[]' { @('CharArray','DynamicCharArray') }
+            'System.Boolean' { @('Boolean','DynamicBoolean') }
+            'System.Char' { @('Int32','DynamicInt32') }
+            default { throw ('Unsupported helper parameter type: {0}.' -f $typeName) }
+        }
+        if ($Arguments[$parameterIndex].Kind -notin $acceptedKinds) { throw ('Unsupported helper argument for parameter {0}.' -f $parameterIndex) }
+    }
+
+    if ($body.ExceptionHandlingClauses.Count -ne 0) { throw 'Unsupported helper method body or exception handlers.' }
+    if (-not $body.InitLocals -and $body.LocalVariables.Count -gt 0) { throw 'Unsupported helper method with uninitialized locals.' }
+    $il = $body.GetILAsByteArray()
+    $stack = New-Object 'System.Collections.Generic.List[object]'
+    if ($null -ne $InitialStack) { foreach ($stackValue in $InitialStack) { $stack.Add($stackValue) } }
+    $locals = New-Object 'System.Collections.Generic.List[object]'
+    if ($null -ne $InitialLocals) {
+        foreach ($localValue in $InitialLocals) { $locals.Add($localValue) }
+    } else {
+        foreach ($local in $body.LocalVariables) {
+            switch ($local.LocalType.FullName) {
+                'System.Int32' { $locals.Add([pscustomobject]@{ Kind = 'Int32'; Value = 0 }) }
+                'System.Int16' { $locals.Add([pscustomobject]@{ Kind = 'Int32'; Value = 0 }) }
+                'System.UInt16' { $locals.Add([pscustomobject]@{ Kind = 'Int32'; Value = 0 }) }
+                'System.StringComparison' { $locals.Add([pscustomobject]@{ Kind = 'Int32'; Value = 0 }) }
+                'System.Int64' { $locals.Add([pscustomobject]@{ Kind = 'Int64'; Value = [long]0 }) }
+                'System.Single' { $locals.Add([pscustomobject]@{ Kind = 'Single'; Value = [single]0 }) }
+                'System.Double' { $locals.Add([pscustomobject]@{ Kind = 'Double'; Value = [double]0 }) }
+                'System.String' { $locals.Add([pscustomobject]@{ Kind = 'String'; Value = $null }) }
+                'System.String[]' { $locals.Add([pscustomobject]@{ Kind = 'DynamicStringArray'; Value = '$null' }) }
+                'System.Object[]' { $locals.Add([pscustomobject]@{ Kind = 'DynamicObjectArray'; Value = '$null' }) }
+                'System.Int32[]' { $locals.Add([pscustomobject]@{ Kind = 'DynamicInt32Array'; Value = '$null' }) }
+                'System.Int64[]' { $locals.Add([pscustomobject]@{ Kind = 'DynamicInt64Array'; Value = '$null' }) }
+                'System.Boolean[]' { $locals.Add([pscustomobject]@{ Kind = 'DynamicBooleanArray'; Value = '$null' }) }
+                'System.Byte[]' { $locals.Add([pscustomobject]@{ Kind = 'DynamicByteArray'; Value = '$null' }) }
+                'System.Int16[]' { $locals.Add([pscustomobject]@{ Kind = 'DynamicInt16Array'; Value = '$null' }) }
+                'System.UInt16[]' { $locals.Add([pscustomobject]@{ Kind = 'DynamicUInt16Array'; Value = '$null' }) }
+                'System.Single[]' { $locals.Add([pscustomobject]@{ Kind = 'DynamicSingleArray'; Value = '$null' }) }
+                'System.Double[]' { $locals.Add([pscustomobject]@{ Kind = 'DynamicDoubleArray'; Value = '$null' }) }
+                'System.Char[]' { $locals.Add([pscustomobject]@{ Kind = 'DynamicCharArray'; Value = '$null' }) }
+                'System.Boolean' { $locals.Add([pscustomobject]@{ Kind = 'Boolean'; Value = $false }) }
+                'System.Char' { $locals.Add([pscustomobject]@{ Kind = 'Int32'; Value = 0 }) }
+                default { throw ('Unsupported helper local type: {0}.' -f $local.LocalType.FullName) }
+            }
+        }
+    }
+    $offset = $StartOffset
+    while ($offset -lt $il.Length) {
+        $op = [int]$il[$offset]; $offset++
+        if ($op -eq 0xfe) {
+            if ($offset -ge $il.Length) { throw 'Malformed two-byte helper opcode.' }
+            $op = 0xfe00 -bor [int]$il[$offset]; $offset++
+        }
+        if ($op -eq 0x8c) {
+            if (($offset + 4) -gt $il.Length -or $stack.Count -eq 0) { throw 'Malformed helper box instruction.' }
+            $token = [BitConverter]::ToInt32($il, $offset); $offset += 4
+            $boxedType = $Method.Module.ResolveType($token)
+            if ($boxedType.FullName -notin @('System.Int32','System.Int64','System.Boolean','System.Char','System.Single','System.Double')) { throw ('Unsupported helper boxed value type: {0}.' -f $boxedType.FullName) }
+            if ($boxedType.FullName -eq 'System.Boolean') {
+                $boxedValue = $stack[$stack.Count - 1]
+                if ($boxedValue.Kind -eq 'Int32') { $stack[$stack.Count - 1] = [pscustomobject]@{ Kind = 'Boolean'; Value = ([int]$boxedValue.Value -ne 0) } }
+                elseif ($boxedValue.Kind -eq 'DynamicInt32') { $stack[$stack.Count - 1] = [pscustomobject]@{ Kind = 'DynamicBoolean'; Value = "([bool]($($boxedValue.Value)))" } }
+                elseif ($boxedValue.Kind -in @('Boolean','DynamicBoolean')) { }
+                else { throw 'Unsupported helper Boolean boxing operand.' }
+            }
+            continue
+        }
+        if ($op -ge 0x02 -and $op -le 0x05) { $stack.Add($Arguments[$op - 0x02]); continue }
+        if ($op -eq 0x0e) {
+            if ($offset -ge $il.Length) { throw 'Malformed helper ldarg.s.' }
+            $index = [int]$il[$offset]; $offset++
+            if ($index -ge $Arguments.Count) { throw 'Helper argument index is out of range.' }
+            $stack.Add($Arguments[$index]); continue
+        }
+        if ($op -ge 0x06 -and $op -le 0x09) { $stack.Add($locals[$op - 0x06]); continue }
+        if ($op -ge 0x0a -and $op -le 0x0d) {
+            if ($stack.Count -eq 0) { throw 'Malformed helper stloc stack.' }
+            $index = $op - 0x0a
+            $locals[$index] = ConvertTo-DirectLocalValue $stack[$stack.Count - 1] $body.LocalVariables[$index].LocalType.FullName
+            $stack.RemoveAt($stack.Count - 1); continue
+        }
+        if ($op -eq 0x11 -or $op -eq 0x13) {
+            if ($offset -ge $il.Length) { throw 'Malformed helper short local operand.' }
+            $index = [int]$il[$offset]; $offset++
+            if ($index -ge $locals.Count -or ($op -eq 0x13 -and $stack.Count -eq 0)) { throw 'Malformed helper short local access.' }
+            if ($op -eq 0x11) { $stack.Add($locals[$index]) }
+            else { $locals[$index] = ConvertTo-DirectLocalValue $stack[$stack.Count - 1] $body.LocalVariables[$index].LocalType.FullName; $stack.RemoveAt($stack.Count - 1) }
+            continue
+        }
+        if ($op -eq 0xfe0c -or $op -eq 0xfe0e) {
+            if (($offset + 2) -gt $il.Length) { throw 'Malformed helper wide local operand.' }
+            $index = [BitConverter]::ToUInt16($il, $offset); $offset += 2
+            if ($index -ge $locals.Count -or ($op -eq 0xfe0e -and $stack.Count -eq 0)) { throw 'Malformed helper wide local access.' }
+            if ($op -eq 0xfe0c) { $stack.Add($locals[$index]) }
+            else { $locals[$index] = ConvertTo-DirectLocalValue $stack[$stack.Count - 1] $body.LocalVariables[$index].LocalType.FullName; $stack.RemoveAt($stack.Count - 1) }
+            continue
+        }
+        if ($op -eq 0xfe09) {
+            if (($offset + 2) -gt $il.Length) { throw 'Malformed helper ldarg.' }
+            $index = [BitConverter]::ToUInt16($il, $offset); $offset += 2
+            if ($index -ge $Arguments.Count) { throw 'Helper argument index is out of range.' }
+            $stack.Add($Arguments[$index]); continue
+        }
+        if ($op -eq 0x45) {
+            if (($offset + 4) -gt $il.Length -or $stack.Count -eq 0) { throw 'Malformed helper switch.' }
+            $count = [BitConverter]::ToInt32($il, $offset); $offset += 4
+            if ($count -lt 0 -or ($offset + 4L * $count) -gt $il.Length) { throw 'Malformed helper switch table.' }
+            $switchBase = $offset + 4 * $count
+            $selector = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            if ($selector.Kind -notin @('Int32','DynamicInt32')) { throw 'Unsupported helper switch selector type.' }
+            $selectorCode = Get-DirectValueExpression $selector
+            $caseResults = New-Object 'System.Collections.Generic.List[object]'
+            $caseCommands = New-Object 'System.Collections.Generic.List[object]'
+            for ($caseIndex = 0; $caseIndex -lt $count; $caseIndex++) {
+                $delta = [BitConverter]::ToInt32($il, $offset + 4 * $caseIndex)
+                $caseTarget = $switchBase + $delta
+                if ($caseTarget -lt 0 -or $caseTarget -ge $il.Length) { throw 'Malformed helper switch target.' }
+                $pathCommands = New-Object 'System.Collections.Generic.List[string]'
+                $pathResult = Convert-ManagedStaticHelperCall -Method $Method -Arguments $Arguments -Commands $pathCommands -Depth ($Depth + 1) -StartOffset $caseTarget -InitialStack $stack.ToArray() -InitialLocals $locals.ToArray()
+                $caseResults.Add($pathResult); $caseCommands.Add($pathCommands)
+            }
+            $defaultCommands = New-Object 'System.Collections.Generic.List[string]'
+            $defaultResult = Convert-ManagedStaticHelperCall -Method $Method -Arguments $Arguments -Commands $defaultCommands -Depth ($Depth + 1) -StartOffset $switchBase -InitialStack $stack.ToArray() -InitialLocals $locals.ToArray()
+            $returnType = $Method.ReturnType.FullName
+            if ($returnType -eq 'System.Void') {
+                if ($defaultResult.Kind -ne 'Void' -or @($caseResults | Where-Object { $_.Kind -ne 'Void' }).Count -gt 0) { throw 'Helper switch void branches return values.' }
+                $switchLines = New-Object 'System.Collections.Generic.List[string]'
+                $switchLines.Add("switch ([int]($selectorCode)) {")
+                for ($caseIndex = 0; $caseIndex -lt $count; $caseIndex++) {
+                    $switchLines.Add("    $caseIndex {")
+                    foreach ($command in $caseCommands[$caseIndex]) { $switchLines.Add('        ' + $command) }
+                    $switchLines.Add('        break')
+                    $switchLines.Add('    }')
+                }
+                $switchLines.Add('    default {')
+                foreach ($command in $defaultCommands) { $switchLines.Add('        ' + $command) }
+                $switchLines.Add('        break')
+                $switchLines.Add('    }')
+                $switchLines.Add('}')
+                $Commands.Add($switchLines -join [Environment]::NewLine)
+                return [pscustomobject]@{ Kind = 'Void'; Value = $null }
+            }
+            $resultType = switch ($returnType) { 'System.Int32' { 'int' } 'System.Int64' { 'long' } 'System.Single' { 'single' } 'System.Double' { 'double' } 'System.String' { 'string' } 'System.Boolean' { 'bool' } default { throw ('Unsupported helper switch return type: {0}.' -f $returnType) } }
+            $returnKinds = switch ($returnType) {
+                'System.Int32' { @('Int32','DynamicInt32') }
+                'System.Int64' { @('Int64','DynamicInt64') }
+                'System.Single' { @('Single','DynamicSingle') }
+                'System.Double' { @('Double','DynamicDouble') }
+                'System.String' { @('String','DynamicString') }
+                'System.Boolean' { @('Boolean','DynamicBoolean') }
+            }
+            if ($defaultResult.Kind -notin $returnKinds -or @($caseResults | Where-Object { $_.Kind -notin $returnKinds }).Count -gt 0) { throw 'Helper switch branches return incompatible values.' }
+            $dynamicKind = switch ($returnType) { 'System.Int32' { 'DynamicInt32' } 'System.Int64' { 'DynamicInt64' } 'System.Single' { 'DynamicSingle' } 'System.Double' { 'DynamicDouble' } 'System.String' { 'DynamicString' } 'System.Boolean' { 'DynamicBoolean' } }
+            $switchBlocks = New-Object 'System.Collections.Generic.List[string]'
+            for ($caseIndex = 0; $caseIndex -lt $count; $caseIndex++) {
+                $caseBody = New-Object 'System.Collections.Generic.List[string]'
+                foreach ($command in $caseCommands[$caseIndex]) { $caseBody.Add($command) }
+                $caseBody.Add(('[{0}]({1})' -f $resultType, (Get-DirectValueExpression $caseResults[$caseIndex])))
+                $caseBody.Add('break')
+                $switchBlocks.Add("    $caseIndex { $($caseBody -join '; ') }")
+            }
+            $defaultBody = New-Object 'System.Collections.Generic.List[string]'
+            foreach ($command in $defaultCommands) { $defaultBody.Add($command) }
+            $defaultBody.Add(('[{0}]({1})' -f $resultType, (Get-DirectValueExpression $defaultResult)))
+            $defaultBody.Add('break')
+            $switchBlocks.Add("    default { $($defaultBody -join '; ') }")
+            $switchExpression = "`$(switch ([int]($selectorCode)) {`n$($switchBlocks -join [Environment]::NewLine)`n})"
+            return [pscustomobject]@{ Kind = $dynamicKind; Value = $switchExpression }
+        }
+        if (($op -ge 0x2c -and $op -le 0x37) -or ($op -ge 0x39 -and $op -le 0x44)) {
+            $branchInstructionOffset = $offset - 1
+            if ($op -le 0x37) {
+                if ($offset -ge $il.Length) { throw 'Malformed helper conditional branch.' }
+                $delta = [int]$il[$offset]; if ($delta -ge 128) { $delta -= 256 }; $offset++
+                $branchOp = $op + 0x0d
+            } else {
+                if (($offset + 4) -gt $il.Length) { throw 'Malformed helper long conditional branch.' }
+                $delta = [BitConverter]::ToInt32($il, $offset); $offset += 4
+                $branchOp = $op
+            }
+            $targetOffset = $offset + $delta
+            if ($targetOffset -le $branchInstructionOffset -or $targetOffset -ge $il.Length) { throw 'Unsupported helper conditional branch target; only forward branches inside the method can be inlined.' }
+            if ($branchOp -eq 0x39 -or $branchOp -eq 0x3a) {
+                if ($stack.Count -lt 1) { throw 'Malformed helper unary branch stack.' }
+                $condition = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                if ($condition.Kind -in @('Boolean','DynamicBoolean')) { $conditionCode = "([bool]($(Get-DirectValueExpression $condition)))" }
+                elseif ($condition.Kind -in @('Int32','DynamicInt32','Int64','DynamicInt64')) { $conditionCode = "([long]($(Get-DirectValueExpression $condition)) -ne 0)" }
+                elseif ($condition.Kind -in @('String','DynamicString')) { $conditionCode = "(`$null -ne ($(Get-DirectValueExpression $condition)))" }
+                else { throw 'Unsupported helper conditional branch value.' }
+                $branchPredicate = if ($branchOp -eq 0x39) { "-not ($conditionCode)" } else { $conditionCode }
+            } else {
+                if ($stack.Count -lt 2) { throw 'Malformed helper comparison branch stack.' }
+                $right = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                $left = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                $comparisonOperator = switch ($branchOp) {
+                    0x3b { '-eq' } 0x3c { '-ge' } 0x3d { '-gt' } 0x3e { '-le' } 0x3f { '-lt' }
+                    0x40 { '-ne' } 0x41 { '-ge' } 0x42 { '-gt' } 0x43 { '-le' } 0x44 { '-lt' }
+                }
+                $leftCode = Get-DirectValueExpression $left; $rightCode = Get-DirectValueExpression $right
+                if ($left.Kind -in @('String','DynamicString') -and $right.Kind -in @('String','DynamicString') -and $branchOp -in @(0x3b,0x40)) {
+                    $equalsCode = "[string]::Equals([string]($leftCode),[string]($rightCode),[StringComparison]::Ordinal)"
+                    $branchPredicate = if ($branchOp -eq 0x3b) { $equalsCode } else { "-not ($equalsCode)" }
+                } elseif ($left.Kind -in @('Int32','DynamicInt32','Int64','DynamicInt64','Single','DynamicSingle','Double','DynamicDouble','Boolean','DynamicBoolean') -and $right.Kind -in @('Int32','DynamicInt32','Int64','DynamicInt64','Single','DynamicSingle','Double','DynamicDouble','Boolean','DynamicBoolean')) {
+                    if ($left.Kind -in @('Boolean','DynamicBoolean')) { $leftCode = "([int]([bool]($leftCode)))" }
+                    if ($right.Kind -in @('Boolean','DynamicBoolean')) { $rightCode = "([int]([bool]($rightCode)))" }
+                    $numberType = if ($left.Kind -in @('Double','DynamicDouble') -or $right.Kind -in @('Double','DynamicDouble')) { 'double' } elseif ($left.Kind -in @('Single','DynamicSingle') -or $right.Kind -in @('Single','DynamicSingle')) { 'single' } else { 'long' }
+                    $branchPredicate = "([$numberType]($leftCode) $comparisonOperator [$numberType]($rightCode))"
+                } else { throw 'Unsupported helper conditional comparison operands.' }
+            }
+            $takenCommands = New-Object 'System.Collections.Generic.List[string]'
+            $fallthroughCommands = New-Object 'System.Collections.Generic.List[string]'
+            $takenResult = Convert-ManagedStaticHelperCall -Method $Method -Arguments $Arguments -Commands $takenCommands -Depth ($Depth + 1) -StartOffset $targetOffset -InitialStack $stack.ToArray() -InitialLocals $locals.ToArray()
+            $fallthroughResult = Convert-ManagedStaticHelperCall -Method $Method -Arguments $Arguments -Commands $fallthroughCommands -Depth ($Depth + 1) -StartOffset $offset -InitialStack $stack.ToArray() -InitialLocals $locals.ToArray()
+            $returnType = $Method.ReturnType.FullName
+            if ($returnType -eq 'System.Void') {
+                if ($takenResult.Kind -ne 'Void' -or $fallthroughResult.Kind -ne 'Void') { throw 'Conditional void helper branches have an invalid return value.' }
+                if ($takenCommands.Count -gt 0 -or $fallthroughCommands.Count -gt 0) {
+                    $Commands.Add("if ($branchPredicate) {")
+                    foreach ($command in $takenCommands) { $Commands.Add('    ' + $command) }
+                    $Commands.Add('} else {')
+                    foreach ($command in $fallthroughCommands) { $Commands.Add('    ' + $command) }
+                    $Commands.Add('}')
+                }
+                return [pscustomobject]@{ Kind = 'Void'; Value = $null }
+            }
+            $resultType = switch ($returnType) { 'System.Int32' { 'int' } 'System.Int64' { 'long' } 'System.Single' { 'single' } 'System.Double' { 'double' } 'System.String' { 'string' } 'System.Boolean' { 'bool' } default { throw ('Unsupported conditional helper return type: {0}.' -f $returnType) } }
+            $returnKinds = switch ($returnType) {
+                'System.Int32' { @('Int32','DynamicInt32') }
+                'System.Int64' { @('Int64','DynamicInt64') }
+                'System.Single' { @('Single','DynamicSingle') }
+                'System.Double' { @('Double','DynamicDouble') }
+                'System.String' { @('String','DynamicString') }
+                'System.Boolean' { @('Boolean','DynamicBoolean') }
+            }
+            if ($takenResult.Kind -notin $returnKinds -or $fallthroughResult.Kind -notin $returnKinds) { throw 'Conditional helper branches return incompatible values.' }
+            $dynamicKind = switch ($returnType) { 'System.Int32' { 'DynamicInt32' } 'System.Int64' { 'DynamicInt64' } 'System.Single' { 'DynamicSingle' } 'System.Double' { 'DynamicDouble' } 'System.String' { 'DynamicString' } 'System.Boolean' { 'DynamicBoolean' } }
+            $takenExpression = Get-DirectValueExpression $takenResult
+            $fallthroughExpression = Get-DirectValueExpression $fallthroughResult
+            $takenBlock = New-Object 'System.Collections.Generic.List[string]'
+            foreach ($command in $takenCommands) { $takenBlock.Add($command) }
+            $takenBlock.Add("[$resultType]($takenExpression)")
+            $fallthroughBlock = New-Object 'System.Collections.Generic.List[string]'
+            foreach ($command in $fallthroughCommands) { $fallthroughBlock.Add($command) }
+            $fallthroughBlock.Add("[$resultType]($fallthroughExpression)")
+            $selectExpression = "`$(if ($branchPredicate) { $($takenBlock -join '; ') } else { $($fallthroughBlock -join '; ') })"
+            return [pscustomobject]@{ Kind = $dynamicKind; Value = $selectExpression }
+        }
+        if ($op -eq 0x2b) {
+            if ($offset -ge $il.Length) { throw 'Malformed helper short branch.' }
+            $delta = [int]$il[$offset]; if ($delta -ge 128) { $delta -= 256 }; $offset++
+            $targetOffset = $offset + $delta
+            if ($targetOffset -lt $offset -or $targetOffset -gt $il.Length) { throw 'Unsupported helper branch; only forward unconditional branches can be inlined.' }
+            $offset = $targetOffset; continue
+        }
+        if ($op -eq 0x38) {
+            if (($offset + 4) -gt $il.Length) { throw 'Malformed helper branch.' }
+            $delta = [BitConverter]::ToInt32($il, $offset); $offset += 4
+            $targetOffset = $offset + $delta
+            if ($targetOffset -lt $offset -or $targetOffset -gt $il.Length) { throw 'Unsupported helper branch; only forward unconditional branches can be inlined.' }
+            $offset = $targetOffset; continue
+        }
+        if ($op -eq 0x28) {
+            if (($offset + 4) -gt $il.Length) { throw 'Malformed helper call token.' }
+            $token = [BitConverter]::ToInt32($il, $offset); $offset += 4
+            $calledMethod = $Method.Module.ResolveMethod($token)
+            $calledParameters = @($calledMethod.GetParameters())
+            if ($calledMethod.Name -eq 'Parse' -and $calledMethod.DeclaringType.FullName -in @('System.Int32','System.Int64','System.UInt16','System.Single','System.Double') -and $calledParameters.Count -eq 1 -and $calledParameters[0].ParameterType.FullName -eq 'System.String' -and $calledMethod.ReturnType.FullName -eq $calledMethod.DeclaringType.FullName) {
+                if ($stack.Count -lt 1) { throw ('Malformed helper {0}.Parse stack.' -f $calledMethod.DeclaringType.Name) }
+                $parseValue = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                if ($parseValue.Kind -notin @('String','DynamicString')) { throw ('Unsupported helper {0}.Parse argument.' -f $calledMethod.DeclaringType.Name) }
+                $parseKind = switch ($calledMethod.DeclaringType.FullName) { 'System.Int32' { 'Int32' } 'System.Int64' { 'Int64' } 'System.UInt16' { 'Int32' } 'System.Single' { 'Single' } 'System.Double' { 'Double' } }
+                $parseType = switch ($calledMethod.DeclaringType.FullName) { 'System.Int32' { 'int' } 'System.Int64' { 'long' } 'System.UInt16' { 'uint16' } 'System.Single' { 'single' } 'System.Double' { 'double' } }
+                if ($parseValue.Kind -eq 'String') {
+                    $parsedValue = switch ($parseKind) {
+                        'Int32' { if ($calledMethod.DeclaringType.FullName -eq 'System.UInt16') { [int][uint16]::Parse([string]$parseValue.Value) } else { [int]::Parse([string]$parseValue.Value) } }
+                        'Int64' { [long]::Parse([string]$parseValue.Value) }
+                        'Single' { [single]::Parse([string]$parseValue.Value) }
+                        'Double' { [double]::Parse([string]$parseValue.Value) }
+                    }
+                    $stack.Add([pscustomobject]@{ Kind = $parseKind; Value = $parsedValue })
+                } else {
+                    if ($calledMethod.DeclaringType.FullName -eq 'System.UInt16') { $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "[int]([uint16]::Parse([string]($(Get-DirectValueExpression $parseValue))))" }) }
+                    else { $stack.Add([pscustomobject]@{ Kind = ('Dynamic' + $parseKind); Value = "[$parseType]::Parse([string]($(Get-DirectValueExpression $parseValue)))" }) }
+                }
+                continue
+            }
+            if ($calledMethod.Module.ModuleVersionId -eq $Method.Module.ModuleVersionId -and $calledMethod.IsStatic) {
+                if ($stack.Count -lt $calledParameters.Count) { throw 'Malformed nested helper call stack.' }
+                $nestedArguments = New-Object object[] $calledParameters.Count
+                for ($argumentIndex = $calledParameters.Count - 1; $argumentIndex -ge 0; $argumentIndex--) {
+                    $nestedArguments[$argumentIndex] = $stack[$stack.Count - 1]
+                    $stack.RemoveAt($stack.Count - 1)
+                }
+                $nestedResult = Convert-ManagedStaticHelperCall -Method $calledMethod -Arguments $nestedArguments -Commands $Commands -Depth ($Depth + 1)
+                if ($calledMethod.ReturnType.FullName -ne 'System.Void') { $stack.Add($nestedResult) }
+                continue
+            }
+            if ($calledMethod.DeclaringType.FullName -eq 'System.String' -and $calledMethod.Name -eq 'Join' -and $calledParameters.Count -eq 2 -and $calledParameters[0].ParameterType.FullName -eq 'System.String' -and $calledParameters[1].ParameterType.FullName -eq 'System.String[]' -and $calledMethod.ReturnType.FullName -eq 'System.String') {
+                if ($stack.Count -lt 2) { throw 'Malformed helper String.Join stack.' }
+                $array = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                $separator = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                if ($separator.Kind -notin @('String','DynamicString') -or $array.Kind -notin @('StringArray','StringArrayLiteral','DynamicStringArray')) { throw 'Unsupported helper String.Join operands.' }
+                $separatorCode = Get-DirectValueExpression $separator
+                $arrayCode = if ($array.Kind -eq 'StringArray') { $array.Value } elseif ($array.Kind -eq 'StringArrayLiteral') { Get-DirectStringArrayExpression $array } else { Get-DirectValueExpression $array }
+                $stack.Add([pscustomobject]@{ Kind = 'DynamicString'; Value = "[string]::Join([string]($separatorCode),[string[]]($arrayCode))" })
+                continue
+            }
+            if ($calledMethod.DeclaringType.FullName -eq 'System.String' -and $calledMethod.Name -eq 'Format' -and $calledParameters.Count -in @(2,3,4) -and $calledParameters[0].ParameterType.FullName -eq 'System.String' -and @($calledParameters | Select-Object -Skip 1 | Where-Object { $_.ParameterType.FullName -ne 'System.Object' }).Count -eq 0 -and $calledMethod.ReturnType.FullName -eq 'System.String') {
+                if ($stack.Count -lt $calledParameters.Count) { throw 'Malformed helper String.Format stack.' }
+                $formatArguments = New-Object object[] $calledParameters.Count
+                for ($argumentIndex = $calledParameters.Count - 1; $argumentIndex -ge 0; $argumentIndex--) {
+                    $formatArguments[$argumentIndex] = $stack[$stack.Count - 1]
+                    $stack.RemoveAt($stack.Count - 1)
+                }
+                if ($formatArguments[0].Kind -notin @('String','DynamicString')) { throw 'Unsupported helper String.Format format string.' }
+                $formatExpression = Get-DirectValueExpression $formatArguments[0]
+                $boxedExpressions = New-Object 'System.Collections.Generic.List[string]'
+                for ($argumentIndex = 1; $argumentIndex -lt $formatArguments.Count; $argumentIndex++) {
+                    $formatArgument = $formatArguments[$argumentIndex]
+                    if ($formatArgument.Kind -notin @('String','DynamicString','DynamicObject','Int32','DynamicInt32','Int64','DynamicInt64','UInt64','DynamicUInt64','Boolean','DynamicBoolean','Single','DynamicSingle','Double','DynamicDouble')) { throw ('Unsupported helper String.Format value type: {0}.' -f $formatArgument.Kind) }
+                    $boxedExpressions.Add("[object]($(Get-DirectValueExpression $formatArgument))")
+                }
+                $stack.Add([pscustomobject]@{ Kind = 'DynamicString'; Value = "[string]::Format([string]($formatExpression), $($boxedExpressions -join ', '))" })
+                continue
+            }
+            if ($calledMethod.DeclaringType.FullName -eq 'System.String' -and $calledMethod.Name -eq 'Format' -and $calledParameters.Count -eq 2 -and $calledParameters[0].ParameterType.FullName -eq 'System.String' -and $calledParameters[1].ParameterType.FullName -eq 'System.Object[]' -and $calledMethod.ReturnType.FullName -eq 'System.String') {
+                if ($stack.Count -lt 2) { throw 'Malformed helper String.Format(string, object[]) stack.' }
+                $array = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                $format = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                if ($format.Kind -notin @('String','DynamicString') -or $array.Kind -ne 'DynamicObjectArray') { throw 'Unsupported helper String.Format(string, object[]) operands.' }
+                $formatCode = Get-DirectValueExpression $format; $arrayCode = Get-DirectValueExpression $array
+                $stack.Add([pscustomobject]@{ Kind = 'DynamicString'; Value = "[string]::Format([string]($formatCode), [object[]]($arrayCode))" })
+                continue
+            }
+            if ($calledMethod.DeclaringType.FullName -eq 'System.String' -and $calledMethod.Name -eq 'Concat' -and $calledParameters.Count -eq 1 -and $calledParameters[0].ParameterType.FullName -eq 'System.String[]' -and $calledMethod.ReturnType.FullName -eq 'System.String') {
+                if ($stack.Count -lt 1) { throw 'Malformed helper String.Concat(string[]) stack.' }
+                $array = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                if ($array.Kind -notin @('StringArray','StringArrayLiteral','DynamicStringArray')) { throw 'Unsupported helper String.Concat(string[]) operand.' }
+                if ($array.Kind -eq 'StringArrayLiteral') {
+                    $stack.Add([pscustomobject]@{ Kind = 'String'; Value = [string]::Concat([string[]]$array.Value) })
+                } else {
+                    $arrayCode = if ($array.Kind -eq 'StringArray') { $array.Value } else { Get-DirectValueExpression $array }
+                    $stack.Add([pscustomobject]@{ Kind = 'DynamicString'; Value = "[string]::Concat([string[]]($arrayCode))" })
+                }
+                continue
+            }
+            if ($calledMethod.DeclaringType.FullName -eq 'System.String' -and $calledMethod.Name -eq 'Concat' -and $calledParameters.Count -ge 2 -and $calledParameters.Count -le 4 -and @($calledParameters | Where-Object { $_.ParameterType.FullName -ne 'System.String' }).Count -eq 0 -and $calledMethod.ReturnType.FullName -eq 'System.String') {
+                if ($stack.Count -lt $calledParameters.Count) { throw 'Malformed helper String.Concat stack.' }
+                $concatArguments = New-Object object[] $calledParameters.Count
+                for ($argumentIndex = $calledParameters.Count - 1; $argumentIndex -ge 0; $argumentIndex--) {
+                    $concatArguments[$argumentIndex] = $stack[$stack.Count - 1]
+                    $stack.RemoveAt($stack.Count - 1)
+                }
+                foreach ($concatArgument in $concatArguments) { if ($concatArgument.Kind -notin @('String','DynamicString')) { throw 'Unsupported helper String.Concat operands.' } }
+                if (@($concatArguments | Where-Object { $_.Kind -eq 'DynamicString' }).Count -eq 0) {
+                    $joined = [string]::Concat([string[]]@($concatArguments | ForEach-Object { [string]$_.Value }))
+                    $stack.Add([pscustomobject]@{ Kind = 'String'; Value = $joined })
+                } else {
+                    $concatExpressions = New-Object 'System.Collections.Generic.List[string]'
+                    foreach ($concatArgument in $concatArguments) { $concatExpressions.Add("([string]($(Get-DirectValueExpression $concatArgument)))") }
+                    $stack.Add([pscustomobject]@{ Kind = 'DynamicString'; Value = "($($concatExpressions -join ' + '))" })
+                }
+                continue
+            }
+            if ($calledMethod.DeclaringType.FullName -eq 'System.String' -and $calledMethod.Name -in @('IsNullOrEmpty','IsNullOrWhiteSpace') -and $calledParameters.Count -eq 1 -and $calledParameters[0].ParameterType.FullName -eq 'System.String' -and $calledMethod.ReturnType.FullName -eq 'System.Boolean') {
+                if ($stack.Count -lt 1) { throw 'Malformed helper String null-check stack.' }
+                $value = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                if ($value.Kind -notin @('String','DynamicString')) { throw 'Unsupported helper String null-check argument.' }
+                $valueCode = Get-DirectValueExpression $value
+                $testMethod = if ($calledMethod.Name -eq 'IsNullOrEmpty') { 'IsNullOrEmpty' } else { 'IsNullOrWhiteSpace' }
+                $stack.Add([pscustomobject]@{ Kind = 'DynamicBoolean'; Value = "[string]::$testMethod([string]($valueCode))" })
+                continue
+            }
+            if ($calledMethod.DeclaringType.FullName -eq 'System.String' -and $calledMethod.Name -eq 'Equals' -and $calledParameters.Count -in @(2,3) -and $calledParameters[0].ParameterType.FullName -eq 'System.String' -and $calledParameters[1].ParameterType.FullName -eq 'System.String' -and ($calledParameters.Count -eq 2 -or $calledParameters[2].ParameterType.FullName -eq 'System.StringComparison') -and $calledMethod.ReturnType.FullName -eq 'System.Boolean') {
+                if ($stack.Count -lt $calledParameters.Count) { throw 'Malformed helper String.Equals stack.' }
+                $mode = if ($calledParameters.Count -eq 3) { $stack[$stack.Count - 1] } else { $null }
+                if ($calledParameters.Count -eq 3) { $stack.RemoveAt($stack.Count - 1) }
+                $right = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                $left = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                if ($left.Kind -notin @('String','DynamicString') -or $right.Kind -notin @('String','DynamicString')) { throw 'Unsupported helper String.Equals operands.' }
+                if ($null -ne $mode -and $mode.Kind -notin @('Int32','DynamicInt32')) { throw 'Unsupported helper String.Equals comparison mode.' }
+                $leftCode = Get-DirectValueExpression $left; $rightCode = Get-DirectValueExpression $right
+                $modeCode = if ($null -eq $mode) { '[StringComparison]::Ordinal' } else { "[StringComparison]($(Get-DirectValueExpression $mode))" }
+                $stack.Add([pscustomobject]@{ Kind = 'DynamicBoolean'; Value = "[string]::Equals($leftCode,$rightCode,$modeCode)" })
+                continue
+            }
+            if ($calledMethod.DeclaringType.FullName -eq 'System.String' -and $calledMethod.Name -in @('Compare','CompareOrdinal') -and $calledParameters.Count -in @(2,3) -and $calledParameters[0].ParameterType.FullName -eq 'System.String' -and $calledParameters[1].ParameterType.FullName -eq 'System.String' -and ($calledParameters.Count -eq 2 -or ($calledMethod.Name -eq 'Compare' -and $calledParameters[2].ParameterType.FullName -eq 'System.StringComparison')) -and $calledMethod.ReturnType.FullName -eq 'System.Int32') {
+                if ($stack.Count -lt $calledParameters.Count) { throw ('Malformed helper String.{0} stack.' -f $calledMethod.Name) }
+                $mode = if ($calledParameters.Count -eq 3) { $stack[$stack.Count - 1] } else { $null }
+                if ($calledParameters.Count -eq 3) { $stack.RemoveAt($stack.Count - 1) }
+                $right = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                $left = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                if ($left.Kind -notin @('String','DynamicString') -or $right.Kind -notin @('String','DynamicString')) { throw ('Unsupported helper String.{0} operands.' -f $calledMethod.Name) }
+                if ($null -ne $mode -and $mode.Kind -notin @('Int32','DynamicInt32')) { throw ('Unsupported helper String.{0} comparison mode.' -f $calledMethod.Name) }
+                $leftCode = Get-DirectValueExpression $left; $rightCode = Get-DirectValueExpression $right
+                if ($null -ne $mode) {
+                    $modeCode = Get-DirectValueExpression $mode
+                    $compareCode = "[string]::Compare($leftCode,$rightCode,[StringComparison]($modeCode))"
+                } else {
+                    $compareCall = if ($calledMethod.Name -eq 'CompareOrdinal') { '[string]::CompareOrdinal' } else { '[string]::Compare' }
+                    $compareCode = "$compareCall($leftCode,$rightCode)"
+                }
+                $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = $compareCode })
+                continue
+            }
+            if ($calledMethod.DeclaringType.FullName -eq 'System.Math' -and $calledMethod.Name -in @('Abs','Min','Max') -and $calledMethod.ReturnType.FullName -in @('System.Int32','System.Int64','System.Single','System.Double') -and $calledParameters.Count -in @(1,2)) {
+                foreach ($parameter in $calledParameters) {
+                    if ($parameter.ParameterType.FullName -ne $calledMethod.ReturnType.FullName) { throw ('Unsupported helper Math.{0} overload.' -f $calledMethod.Name) }
+                }
+                if ($stack.Count -lt $calledParameters.Count) { throw ('Malformed helper Math.{0} stack.' -f $calledMethod.Name) }
+                $mathArguments = New-Object object[] $calledParameters.Count
+                for ($argumentIndex = $calledParameters.Count - 1; $argumentIndex -ge 0; $argumentIndex--) {
+                    $mathArguments[$argumentIndex] = $stack[$stack.Count - 1]
+                    $stack.RemoveAt($stack.Count - 1)
+                }
+                $numberType = switch ($calledMethod.ReturnType.FullName) { 'System.Int32' { 'int' } 'System.Int64' { 'long' } 'System.Single' { 'single' } 'System.Double' { 'double' } }
+                $acceptedKinds = switch ($calledMethod.ReturnType.FullName) { 'System.Int32' { @('Int32','DynamicInt32') } 'System.Int64' { @('Int64','DynamicInt64') } 'System.Single' { @('Single','DynamicSingle') } 'System.Double' { @('Double','DynamicDouble') } }
+                $mathExpressions = New-Object 'System.Collections.Generic.List[string]'
+                foreach ($mathArgument in $mathArguments) {
+                    if ($mathArgument.Kind -notin $acceptedKinds) { throw ('Unsupported helper Math.{0} argument.' -f $calledMethod.Name) }
+                    $mathExpressions.Add("[$numberType]($(Get-DirectValueExpression $mathArgument))")
+                }
+                $mathKind = switch ($calledMethod.ReturnType.FullName) { 'System.Int32' { 'DynamicInt32' } 'System.Int64' { 'DynamicInt64' } 'System.Single' { 'DynamicSingle' } 'System.Double' { 'DynamicDouble' } }
+                $stack.Add([pscustomobject]@{ Kind = $mathKind; Value = "[Math]::$($calledMethod.Name)($($mathExpressions -join ', '))" })
+                continue
+            }
+            if ($calledMethod.DeclaringType.FullName -eq 'System.Math' -and $calledMethod.Name -in @('Sqrt','Pow','Round','Floor','Ceiling','Truncate','Sin','Cos','Tan','Asin','Acos','Atan','Atan2','Exp','Log','Log10','Sinh','Cosh','Tanh') -and $calledMethod.ReturnType.FullName -eq 'System.Double') {
+                $validMathSignature = $false
+                if ($calledMethod.Name -in @('Pow','Atan2') -or ($calledMethod.Name -eq 'Log' -and $calledParameters.Count -eq 2)) { $validMathSignature = ($calledParameters.Count -eq 2 -and @($calledParameters | Where-Object { $_.ParameterType.FullName -ne 'System.Double' }).Count -eq 0) }
+                elseif ($calledMethod.Name -eq 'Round' -and $calledParameters.Count -eq 2) { $validMathSignature = ($calledParameters[0].ParameterType.FullName -eq 'System.Double' -and $calledParameters[1].ParameterType.FullName -eq 'System.Int32') }
+                else { $validMathSignature = ($calledParameters.Count -eq 1 -and $calledParameters[0].ParameterType.FullName -eq 'System.Double') }
+                if (-not $validMathSignature) { throw ('Unsupported helper System.Math overload: {0}.' -f $calledMethod) }
+                if ($stack.Count -lt $calledParameters.Count) { throw ('Malformed helper Math.{0} stack.' -f $calledMethod.Name) }
+                $mathArguments = New-Object object[] $calledParameters.Count
+                for ($argumentIndex = $calledParameters.Count - 1; $argumentIndex -ge 0; $argumentIndex--) {
+                    $mathArguments[$argumentIndex] = $stack[$stack.Count - 1]
+                    $stack.RemoveAt($stack.Count - 1)
+                }
+                $mathExpressions = New-Object 'System.Collections.Generic.List[string]'
+                for ($argumentIndex = 0; $argumentIndex -lt $mathArguments.Count; $argumentIndex++) {
+                    $argumentType = $calledParameters[$argumentIndex].ParameterType.FullName
+                    $argumentKind = if ($argumentType -eq 'System.Double') { @('Double','DynamicDouble') } else { @('Int32','DynamicInt32') }
+                    if ($mathArguments[$argumentIndex].Kind -notin $argumentKind) { throw ('Unsupported helper Math.{0} argument kind: {1}.' -f $calledMethod.Name, $mathArguments[$argumentIndex].Kind) }
+                    $powerShellType = if ($argumentType -eq 'System.Double') { 'double' } else { 'int' }
+                    $mathExpressions.Add("[$powerShellType]($(Get-DirectValueExpression $mathArguments[$argumentIndex]))")
+                }
+                $stack.Add([pscustomobject]@{ Kind = 'DynamicDouble'; Value = "[Math]::$($calledMethod.Name)($($mathExpressions -join ', '))" })
+                continue
+            }
+            if ($calledMethod.DeclaringType.FullName -ne 'System.Console' -or $calledMethod.Name -notin @('Write','WriteLine') -or $calledMethod.ReturnType.FullName -ne 'System.Void' -or $calledParameters.Count -gt 1) {
+                throw ('Unsupported nested helper call {0}.{1}.' -f $calledMethod.DeclaringType.FullName, $calledMethod.Name)
+            }
+            if ($calledParameters.Count -eq 0) { $Commands.Add("[Console]::$($calledMethod.Name)()"); continue }
+            if ($stack.Count -eq 0) { throw 'Malformed helper Console call stack.' }
+            $value = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            $parameterType = $calledParameters[0].ParameterType.FullName
+            $expectedKinds = switch ($parameterType) {
+                'System.String' { @('String','DynamicString') }
+                'System.Int32' { @('Int32','DynamicInt32') }
+                'System.UInt16' { @('Int32','DynamicInt32') }
+                'System.Int64' { @('Int64','DynamicInt64') }
+                'System.Single' { @('Single','DynamicSingle') }
+                'System.Double' { @('Double','DynamicDouble') }
+                'System.Boolean' { @('Boolean','DynamicBoolean') }
+                'System.Char' { @('Int32','DynamicInt32') }
+                default { @() }
+            }
+            if ($value.Kind -notin $expectedKinds) { throw ('Unsupported helper Console.{0} argument type.' -f $calledMethod.Name) }
+            $valueExpression = Get-DirectValueExpression $value
+            if ($parameterType -eq 'System.Char') { $valueExpression = "[char]($valueExpression)" }
+            elseif ($parameterType -eq 'System.Int32') { $valueExpression = "[int]($valueExpression)" }
+            elseif ($parameterType -eq 'System.UInt16') { $valueExpression = "[uint16]($valueExpression)" }
+            elseif ($parameterType -eq 'System.Int64') { $valueExpression = "[long]($valueExpression)" }
+            elseif ($parameterType -eq 'System.Single') { $valueExpression = "[single]($valueExpression)" }
+            elseif ($parameterType -eq 'System.Double') { $valueExpression = "[double]($valueExpression)" }
+            elseif ($parameterType -eq 'System.String') { $valueExpression = "[string]($valueExpression)" }
+            elseif ($parameterType -eq 'System.Boolean') { $valueExpression = "[bool]($valueExpression)" }
+            $Commands.Add("[Console]::$($calledMethod.Name)($valueExpression)")
+            continue
+        }
+        if ($op -eq 0x6f) {
+            if (($offset + 4) -gt $il.Length) { throw 'Malformed helper virtual-call token.' }
+            $token = [BitConverter]::ToInt32($il, $offset); $offset += 4
+            $calledMethod = $Method.Module.ResolveMethod($token)
+            $calledParameters = @($calledMethod.GetParameters())
+            if ($calledMethod.DeclaringType.FullName -ne 'System.String') { throw 'Unsupported helper virtual call; only selected String methods can be inlined.' }
+            $requiredStack = $calledParameters.Count + 1
+            if ($stack.Count -lt $requiredStack) { throw 'Malformed helper String method stack.' }
+            $methodArguments = New-Object object[] $calledParameters.Count
+            for ($argumentIndex = $calledParameters.Count - 1; $argumentIndex -ge 0; $argumentIndex--) {
+                $methodArguments[$argumentIndex] = $stack[$stack.Count - 1]
+                $stack.RemoveAt($stack.Count - 1)
+            }
+            $receiver = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            if ($receiver.Kind -notin @('String','DynamicString')) { throw 'Unsupported helper String receiver.' }
+            $receiverCode = Get-DirectValueExpression $receiver
+            if ($calledMethod.Name -eq 'get_Chars' -and $calledParameters.Count -eq 1 -and $calledParameters[0].ParameterType.FullName -eq 'System.Int32' -and $calledMethod.ReturnType.FullName -eq 'System.Char') {
+                $index = $methodArguments[0]
+                if ($index.Kind -notin @('Int32','DynamicInt32')) { throw 'Unsupported helper String character index.' }
+                $indexCode = Get-DirectValueExpression $index
+                $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "(Get-TranslatedStringCharacter -Value ([string]($receiverCode)) -Index ([int]($indexCode)))" }); continue
+            }
+            if ($calledMethod.Name -eq 'Equals' -and $calledMethod.ReturnType.FullName -eq 'System.Boolean' -and $calledParameters.Count -eq 1 -and $calledParameters[0].ParameterType.FullName -eq 'System.String') {
+                $argument = $methodArguments[0]
+                if ($argument.Kind -notin @('String','DynamicString')) { throw 'Unsupported helper String.Equals argument.' }
+                $argumentCode = Get-DirectValueExpression $argument
+                $stack.Add([pscustomobject]@{ Kind = 'DynamicBoolean'; Value = "[string]::Equals([string]($receiverCode),[string]($argumentCode),[StringComparison]::Ordinal)" }); continue
+            }
+            if ($calledMethod.Name -eq 'Equals' -and $calledMethod.ReturnType.FullName -eq 'System.Boolean' -and $calledParameters.Count -eq 2 -and $calledParameters[0].ParameterType.FullName -eq 'System.String' -and $calledParameters[1].ParameterType.FullName -eq 'System.StringComparison') {
+                $argument = $methodArguments[0]; $mode = $methodArguments[1]
+                if ($argument.Kind -notin @('String','DynamicString') -or $mode.Kind -notin @('Int32','DynamicInt32')) { throw 'Unsupported helper String.Equals arguments.' }
+                $argumentCode = Get-DirectValueExpression $argument; $modeCode = Get-DirectValueExpression $mode
+                $stack.Add([pscustomobject]@{ Kind = 'DynamicBoolean'; Value = "[string]::Equals($receiverCode,$argumentCode,[StringComparison]($modeCode))" }); continue
+            }
+            if ($calledMethod.Name -eq 'ToCharArray' -and $calledParameters.Count -eq 0 -and $calledMethod.ReturnType.FullName -eq 'System.Char[]') {
+                if ($receiver.Kind -eq 'String') { $stack.Add([pscustomobject]@{ Kind = 'CharArray'; Value = ([string]$receiver.Value).ToCharArray() }) }
+                else { $stack.Add([pscustomobject]@{ Kind = 'DynamicCharArray'; Value = "([string]($receiverCode)).ToCharArray()" }) }
+                continue
+            }
+            $isCharSplit = $calledMethod.Name -eq 'Split' -and $calledMethod.ReturnType.FullName -eq 'System.String[]' -and (($calledParameters.Count -eq 1 -and $calledParameters[0].ParameterType.FullName -eq 'System.Char[]') -or ($calledParameters.Count -eq 2 -and $calledParameters[0].ParameterType.FullName -eq 'System.Char[]' -and $calledParameters[1].ParameterType.FullName -eq 'System.StringSplitOptions'))
+            if ($isCharSplit) {
+                $characters = $methodArguments[0]
+                if ($characters.Kind -notin @('CharArray','DynamicCharArray')) { throw 'Unsupported helper String.Split character array.' }
+                $charactersCode = if ($characters.Kind -eq 'CharArray') { Get-DirectCharArrayExpression $characters } else { Get-DirectValueExpression $characters }
+                $splitExpression = "([string]($receiverCode)).Split([char[]]($charactersCode)"
+                if ($calledParameters.Count -eq 2) {
+                    $options = $methodArguments[1]
+                    if ($options.Kind -ne 'Int32' -or $options.Value -notin @(0,1)) { throw 'Unsupported helper String.Split options.' }
+                    $splitExpression += (', [StringSplitOptions]{0}' -f [int]$options.Value)
+                }
+                $splitExpression += ')'
+                $stack.Add([pscustomobject]@{ Kind = 'DynamicStringArray'; Value = $splitExpression }); continue
+            }
+            if ($calledMethod.Name -eq 'get_Length' -and $calledParameters.Count -eq 0 -and $calledMethod.ReturnType.FullName -eq 'System.Int32') {
+                $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "([string]($receiverCode)).Length" }); continue
+            }
+            if ($calledMethod.Name -in @('ToUpperInvariant','ToLowerInvariant','Trim','TrimStart','TrimEnd') -and $calledParameters.Count -eq 0 -and $calledMethod.ReturnType.FullName -eq 'System.String') {
+                $stack.Add([pscustomobject]@{ Kind = 'DynamicString'; Value = "([string]($receiverCode)).$($calledMethod.Name)()" }); continue
+            }
+            if ($calledMethod.Name -in @('Contains','StartsWith','EndsWith','IndexOf','LastIndexOf') -and $calledParameters.Count -eq 1 -and $calledParameters[0].ParameterType.FullName -eq 'System.String') {
+                $argument = $methodArguments[0]
+                if ($argument.Kind -notin @('String','DynamicString')) { throw ('Unsupported helper String.{0} argument.' -f $calledMethod.Name) }
+                $argumentCode = Get-DirectValueExpression $argument
+                $resultKind = if ($calledMethod.ReturnType.FullName -eq 'System.Boolean') { 'DynamicBoolean' } elseif ($calledMethod.ReturnType.FullName -eq 'System.Int32') { 'DynamicInt32' } else { throw ('Unsupported helper String.{0} return type.' -f $calledMethod.Name) }
+                $stack.Add([pscustomobject]@{ Kind = $resultKind; Value = "([string]($receiverCode)).$($calledMethod.Name)([string]($argumentCode))" }); continue
+            }
+            if ($calledMethod.Name -eq 'Substring' -and $calledMethod.ReturnType.FullName -eq 'System.String' -and $calledParameters.Count -in @(1,2)) {
+                $argumentCodes = New-Object 'System.Collections.Generic.List[string]'
+                foreach ($argument in $methodArguments) {
+                    if ($argument.Kind -notin @('Int32','DynamicInt32')) { throw 'Unsupported helper String.Substring index type.' }
+                    $argumentCodes.Add('[int]({0})' -f (Get-DirectValueExpression $argument))
+                }
+                $stack.Add([pscustomobject]@{ Kind = 'DynamicString'; Value = "([string]($receiverCode)).Substring($($argumentCodes -join ', '))" }); continue
+            }
+            if ($calledMethod.Name -eq 'Replace' -and $calledMethod.ReturnType.FullName -eq 'System.String' -and $calledParameters.Count -eq 2 -and $calledParameters[0].ParameterType.FullName -eq 'System.String' -and $calledParameters[1].ParameterType.FullName -eq 'System.String') {
+                foreach ($argument in $methodArguments) { if ($argument.Kind -notin @('String','DynamicString')) { throw 'Unsupported helper String.Replace argument.' } }
+                $oldCode = Get-DirectValueExpression $methodArguments[0]; $newCode = Get-DirectValueExpression $methodArguments[1]
+                $stack.Add([pscustomobject]@{ Kind = 'DynamicString'; Value = "([string]($receiverCode)).Replace([string]($oldCode),[string]($newCode))" }); continue
+            }
+            throw ('Unsupported helper String method: {0}.' -f $calledMethod.Name)
+        }
+        if ($op -eq 0x00) { continue }
+        if ($op -eq 0x14) { $stack.Add([pscustomobject]@{ Kind = 'String'; Value = $null }); continue }
+        if ($op -eq 0x15) { $stack.Add([pscustomobject]@{ Kind = 'Int32'; Value = -1 }); continue }
+        if ($op -ge 0x16 -and $op -le 0x1e) { $stack.Add([pscustomobject]@{ Kind = 'Int32'; Value = ($op - 0x16) }); continue }
+        if ($op -eq 0x1f) {
+            if ($offset -ge $il.Length) { throw 'Malformed helper ldc.i4.s.' }
+            $value = [int]$il[$offset]; if ($value -ge 128) { $value -= 256 }; $offset++
+            $stack.Add([pscustomobject]@{ Kind = 'Int32'; Value = $value }); continue
+        }
+        if ($op -eq 0x20) {
+            if (($offset + 4) -gt $il.Length) { throw 'Malformed helper ldc.i4.' }
+            $value = [BitConverter]::ToInt32($il, $offset); $offset += 4
+            $stack.Add([pscustomobject]@{ Kind = 'Int32'; Value = $value }); continue
+        }
+        if ($op -eq 0x21) {
+            if (($offset + 8) -gt $il.Length) { throw 'Malformed helper ldc.i8.' }
+            $value = [BitConverter]::ToInt64($il, $offset); $offset += 8
+            $stack.Add([pscustomobject]@{ Kind = 'Int64'; Value = $value }); continue
+        }
+        if ($op -eq 0x22) {
+            if (($offset + 4) -gt $il.Length) { throw 'Malformed helper ldc.r4.' }
+            $value = [BitConverter]::ToSingle($il, $offset); $offset += 4
+            $stack.Add([pscustomobject]@{ Kind = 'Single'; Value = [single]$value }); continue
+        }
+        if ($op -eq 0x23) {
+            if (($offset + 8) -gt $il.Length) { throw 'Malformed helper ldc.r8.' }
+            $value = [BitConverter]::ToDouble($il, $offset); $offset += 8
+            $stack.Add([pscustomobject]@{ Kind = 'Double'; Value = [double]$value }); continue
+        }
+        if ($op -eq 0x72) {
+            if (($offset + 4) -gt $il.Length) { throw 'Malformed helper ldstr.' }
+            $token = [BitConverter]::ToInt32($il, $offset); $offset += 4
+            $stack.Add([pscustomobject]@{ Kind = 'String'; Value = $Method.Module.ResolveString($token) }); continue
+        }
+        if ($op -eq 0x25) {
+            if ($stack.Count -eq 0) { throw 'Malformed helper dup stack.' }
+            $stack.Add($stack[$stack.Count - 1]); continue
+        }
+        if ($op -eq 0x26) {
+            if ($stack.Count -eq 0) { throw 'Malformed helper pop stack.' }
+            $stack.RemoveAt($stack.Count - 1); continue
+        }
+        if ($op -eq 0x8d) {
+            if (($offset + 4) -gt $il.Length -or $stack.Count -eq 0) { throw 'Malformed helper newarr.' }
+            $token = [BitConverter]::ToInt32($il, $offset); $offset += 4
+            $elementType = $Method.Module.ResolveType($token)
+            $length = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            if ($elementType.FullName -eq 'System.Char' -and $length.Kind -eq 'Int32' -and $length.Value -ge 0) {
+                $stack.Add([pscustomobject]@{ Kind = 'CharArray'; Value = (New-Object 'System.Char[]' -ArgumentList ([int]$length.Value)) }); continue
+            }
+            if ($elementType.FullName -eq 'System.Object' -and $length.Kind -in @('Int32','DynamicInt32')) {
+                $lengthCode = Get-DirectValueExpression $length
+                $arrayName = '$script:TranslatedHelperArray{0}' -f $script:DirectHelperTemporaryIndex
+                $script:DirectHelperTemporaryIndex++
+                $Commands.Add("$arrayName = [Array]::CreateInstance([object], [int]($lengthCode))")
+                $stack.Add([pscustomobject]@{ Kind = 'DynamicObjectArray'; Value = $arrayName }); continue
+            }
+            if ($elementType.FullName -eq 'System.String' -and $length.Kind -in @('Int32','DynamicInt32')) {
+                $lengthCode = Get-DirectValueExpression $length
+                $arrayName = '$script:TranslatedHelperArray{0}' -f $script:DirectHelperTemporaryIndex
+                $script:DirectHelperTemporaryIndex++
+                $Commands.Add("$arrayName = [Array]::CreateInstance([string], [int]($lengthCode))")
+                $stack.Add([pscustomobject]@{ Kind = 'DynamicStringArray'; Value = $arrayName }); continue
+            }
+            if ($elementType.FullName -eq 'System.Int32' -and $length.Kind -in @('Int32','DynamicInt32')) {
+                $lengthCode = Get-DirectValueExpression $length
+                $arrayName = '$script:TranslatedHelperArray{0}' -f $script:DirectHelperTemporaryIndex
+                $script:DirectHelperTemporaryIndex++
+                $Commands.Add("$arrayName = [Array]::CreateInstance([int], [int]($lengthCode))")
+                $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32Array'; Value = $arrayName }); continue
+            }
+            if ($elementType.FullName -eq 'System.Int64' -and $length.Kind -in @('Int32','DynamicInt32')) {
+                $lengthCode = Get-DirectValueExpression $length
+                $arrayName = '$script:TranslatedHelperArray{0}' -f $script:DirectHelperTemporaryIndex
+                $script:DirectHelperTemporaryIndex++
+                $Commands.Add("$arrayName = [Array]::CreateInstance([long], [int]($lengthCode))")
+                $stack.Add([pscustomobject]@{ Kind = 'DynamicInt64Array'; Value = $arrayName }); continue
+            }
+            if ($elementType.FullName -eq 'System.Boolean' -and $length.Kind -in @('Int32','DynamicInt32')) {
+                $lengthCode = Get-DirectValueExpression $length
+                $arrayName = '$script:TranslatedHelperArray{0}' -f $script:DirectHelperTemporaryIndex
+                $script:DirectHelperTemporaryIndex++
+                $Commands.Add("$arrayName = [Array]::CreateInstance([bool], [int]($lengthCode))")
+                $stack.Add([pscustomobject]@{ Kind = 'DynamicBooleanArray'; Value = $arrayName }); continue
+            }
+            if ($elementType.FullName -eq 'System.Byte' -and $length.Kind -in @('Int32','DynamicInt32')) {
+                $lengthCode = Get-DirectValueExpression $length
+                $arrayName = '$script:TranslatedHelperArray{0}' -f $script:DirectHelperTemporaryIndex
+                $script:DirectHelperTemporaryIndex++
+                $Commands.Add("$arrayName = [Array]::CreateInstance([byte], [int]($lengthCode))")
+                $stack.Add([pscustomobject]@{ Kind = 'DynamicByteArray'; Value = $arrayName }); continue
+            }
+            if ($elementType.FullName -eq 'System.Int16' -and $length.Kind -in @('Int32','DynamicInt32')) {
+                $lengthCode = Get-DirectValueExpression $length
+                $arrayName = '$script:TranslatedHelperArray{0}' -f $script:DirectHelperTemporaryIndex
+                $script:DirectHelperTemporaryIndex++
+                $Commands.Add("$arrayName = [Array]::CreateInstance([int16], [int]($lengthCode))")
+                $stack.Add([pscustomobject]@{ Kind = 'DynamicInt16Array'; Value = $arrayName }); continue
+            }
+            if ($elementType.FullName -eq 'System.UInt16' -and $length.Kind -in @('Int32','DynamicInt32')) {
+                $lengthCode = Get-DirectValueExpression $length
+                $arrayName = '$script:TranslatedHelperArray{0}' -f $script:DirectHelperTemporaryIndex
+                $script:DirectHelperTemporaryIndex++
+                $Commands.Add("$arrayName = [Array]::CreateInstance([uint16], [int]($lengthCode))")
+                $stack.Add([pscustomobject]@{ Kind = 'DynamicUInt16Array'; Value = $arrayName }); continue
+            }
+            if ($elementType.FullName -eq 'System.Single' -and $length.Kind -in @('Int32','DynamicInt32')) {
+                $lengthCode = Get-DirectValueExpression $length
+                $arrayName = '$script:TranslatedHelperArray{0}' -f $script:DirectHelperTemporaryIndex
+                $script:DirectHelperTemporaryIndex++
+                $Commands.Add("$arrayName = [Array]::CreateInstance([single], [int]($lengthCode))")
+                $stack.Add([pscustomobject]@{ Kind = 'DynamicSingleArray'; Value = $arrayName }); continue
+            }
+            if ($elementType.FullName -eq 'System.Double' -and $length.Kind -in @('Int32','DynamicInt32')) {
+                $lengthCode = Get-DirectValueExpression $length
+                $arrayName = '$script:TranslatedHelperArray{0}' -f $script:DirectHelperTemporaryIndex
+                $script:DirectHelperTemporaryIndex++
+                $Commands.Add("$arrayName = [Array]::CreateInstance([double], [int]($lengthCode))")
+                $stack.Add([pscustomobject]@{ Kind = 'DynamicDoubleArray'; Value = $arrayName }); continue
+            }
+            throw 'Unsupported helper array allocation; only Char arrays with constant lengths and Object, String, Int32, Int64, Int16, UInt16, Single, Double, Boolean, or Byte arrays with Int32 lengths are supported.'
+        }
+        if ($op -eq 0xa2) {
+            if ($stack.Count -lt 3) { throw 'Malformed helper stelem.ref stack.' }
+            $value = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            $index = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            $array = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            if ($index.Kind -notin @('Int32','DynamicInt32')) { throw 'Unsupported helper stelem.ref index.' }
+            $arrayCode = Get-DirectValueExpression $array; $indexCode = Get-DirectValueExpression $index; $valueCode = Get-DirectValueExpression $value
+            if ($array.Kind -eq 'DynamicObjectArray' -and $value.Kind -in @('String','DynamicString','Int32','DynamicInt32','Int64','DynamicInt64','UInt64','DynamicUInt64','Boolean','DynamicBoolean','Single','DynamicSingle','Double','DynamicDouble')) {
+                $Commands.Add("Set-TranslatedObjectArrayItem -Array ([object[]]($arrayCode)) -Index ([int]($indexCode)) -Value ([object]($valueCode))")
+            } elseif ($array.Kind -eq 'DynamicStringArray' -and $value.Kind -in @('String','DynamicString')) {
+                $Commands.Add("Set-TranslatedStringArrayItem -Array ([string[]]($arrayCode)) -Index ([int]($indexCode)) -Value ([string]($valueCode))")
+            } else { throw 'Unsupported helper stelem.ref array or value type.' }
+            continue
+        }
+        if ($op -eq 0x9e) {
+            if ($stack.Count -lt 3) { throw 'Malformed helper stelem.i4 stack.' }
+            $value = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            $index = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            $array = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            if ($array.Kind -ne 'DynamicInt32Array' -or $index.Kind -notin @('Int32','DynamicInt32') -or $value.Kind -notin @('Int32','DynamicInt32')) { throw 'Unsupported helper stelem.i4 operands.' }
+            $arrayCode = Get-DirectValueExpression $array; $indexCode = Get-DirectValueExpression $index; $valueCode = Get-DirectValueExpression $value
+            $Commands.Add("Set-TranslatedInt32ArrayItem -Array ([int[]]($arrayCode)) -Index ([int]($indexCode)) -Value ([int]($valueCode))")
+            continue
+        }
+        if ($op -in @(0xa0,0xa1)) {
+            if ($stack.Count -lt 3) { throw 'Malformed helper floating-point array store stack.' }
+            $value = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            $index = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            $array = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            $isSingleArray = $op -eq 0xa0
+            $arrayKind = if ($isSingleArray) { 'DynamicSingleArray' } else { 'DynamicDoubleArray' }
+            $valueKinds = if ($isSingleArray) { @('Single','DynamicSingle') } else { @('Double','DynamicDouble') }
+            $arrayType = if ($isSingleArray) { 'single' } else { 'double' }
+            $helperName = if ($isSingleArray) { 'Set-TranslatedSingleArrayItem' } else { 'Set-TranslatedDoubleArrayItem' }
+            if ($array.Kind -ne $arrayKind -or $index.Kind -notin @('Int32','DynamicInt32') -or $value.Kind -notin $valueKinds) { throw 'Unsupported helper floating-point array store operands.' }
+            $arrayCode = Get-DirectValueExpression $array; $indexCode = Get-DirectValueExpression $index; $valueCode = Get-DirectValueExpression $value
+            $Commands.Add("$helperName -Array ([$arrayType[]]($arrayCode)) -Index ([int]($indexCode)) -Value ([$arrayType]($valueCode))")
+            continue
+        }
+        if ($op -eq 0x94) {
+            if ($stack.Count -lt 2) { throw 'Malformed helper ldelem.i4 stack.' }
+            $index = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            $array = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            if ($array.Kind -ne 'DynamicInt32Array' -or $index.Kind -notin @('Int32','DynamicInt32')) { throw 'Unsupported helper ldelem.i4 operands.' }
+            $arrayCode = Get-DirectValueExpression $array; $indexCode = Get-DirectValueExpression $index
+            $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "(Get-TranslatedInt32ArrayItem -Array ([int[]]($arrayCode)) -Index ([int]($indexCode)))" })
+            continue
+        }
+        if ($op -in @(0x98,0x99)) {
+            if ($stack.Count -lt 2) { throw 'Malformed helper floating-point array load stack.' }
+            $index = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            $array = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            $isSingleArray = $op -eq 0x98
+            $arrayKind = if ($isSingleArray) { 'DynamicSingleArray' } else { 'DynamicDoubleArray' }
+            $arrayType = if ($isSingleArray) { 'single' } else { 'double' }
+            $resultKind = if ($isSingleArray) { 'DynamicSingle' } else { 'DynamicDouble' }
+            $helperName = if ($isSingleArray) { 'Get-TranslatedSingleArrayItem' } else { 'Get-TranslatedDoubleArrayItem' }
+            if ($array.Kind -ne $arrayKind -or $index.Kind -notin @('Int32','DynamicInt32')) { throw 'Unsupported helper floating-point array load operands.' }
+            $arrayCode = Get-DirectValueExpression $array; $indexCode = Get-DirectValueExpression $index
+            $stack.Add([pscustomobject]@{ Kind = $resultKind; Value = "($helperName -Array ([$arrayType[]]($arrayCode)) -Index ([int]($indexCode)))" })
+            continue
+        }
+        if ($op -eq 0x9f) {
+            if ($stack.Count -lt 3) { throw 'Malformed helper stelem.i8 stack.' }
+            $value = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            $index = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            $array = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            if ($array.Kind -ne 'DynamicInt64Array' -or $index.Kind -notin @('Int32','DynamicInt32') -or $value.Kind -notin @('Int64','DynamicInt64')) { throw 'Unsupported helper stelem.i8 operands.' }
+            $arrayCode = Get-DirectValueExpression $array; $indexCode = Get-DirectValueExpression $index; $valueCode = Get-DirectValueExpression $value
+            $Commands.Add("Set-TranslatedInt64ArrayItem -Array ([long[]]($arrayCode)) -Index ([int]($indexCode)) -Value ([long]($valueCode))")
+            continue
+        }
+        if ($op -eq 0x9c) {
+            if ($stack.Count -lt 3) { throw 'Malformed helper stelem.i1 stack.' }
+            $value = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            $index = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            $array = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            if ($index.Kind -notin @('Int32','DynamicInt32')) { throw 'Unsupported helper stelem.i1 index.' }
+            $arrayCode = Get-DirectValueExpression $array; $indexCode = Get-DirectValueExpression $index; $valueCode = Get-DirectValueExpression $value
+            if ($array.Kind -eq 'DynamicBooleanArray' -and $value.Kind -in @('Int32','DynamicInt32','Boolean','DynamicBoolean')) {
+                if ($value.Kind -in @('Int32','DynamicInt32')) { $valueCode = "([int]($valueCode) -ne 0)" }
+                $Commands.Add("Set-TranslatedBooleanArrayItem -Array ([bool[]]($arrayCode)) -Index ([int]($indexCode)) -Value ([bool]($valueCode))")
+            } elseif ($array.Kind -eq 'DynamicByteArray' -and $value.Kind -in @('Int32','DynamicInt32')) {
+                $valueCode = "(Convert-IlByte -Value ([long]($valueCode)))"
+                $Commands.Add("Set-TranslatedByteArrayItem -Array ([byte[]]($arrayCode)) -Index ([int]($indexCode)) -Value ([byte]($valueCode))")
+            } else { throw 'Unsupported helper stelem.i1 array or value type.' }
+            continue
+        }
+        if ($op -in @(0x90,0x91)) {
+            if ($stack.Count -lt 2) { throw 'Malformed helper Boolean array load stack.' }
+            $index = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            $array = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            if ($index.Kind -notin @('Int32','DynamicInt32')) { throw 'Unsupported helper byte-sized array load index.' }
+            $arrayCode = Get-DirectValueExpression $array; $indexCode = Get-DirectValueExpression $index
+            if ($array.Kind -eq 'DynamicBooleanArray') {
+                $stack.Add([pscustomobject]@{ Kind = 'DynamicBoolean'; Value = "(Get-TranslatedBooleanArrayItem -Array ([bool[]]($arrayCode)) -Index ([int]($indexCode)))" })
+            } elseif ($array.Kind -eq 'DynamicByteArray') {
+                $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "(Get-TranslatedByteArrayItem -Array ([byte[]]($arrayCode)) -Index ([int]($indexCode)))" })
+            } else { throw 'Unsupported helper byte-sized array load type.' }
+            continue
+        }
+        if ($op -eq 0x96) {
+            if ($stack.Count -lt 2) { throw 'Malformed helper ldelem.i8 stack.' }
+            $index = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            $array = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            if ($array.Kind -ne 'DynamicInt64Array' -or $index.Kind -notin @('Int32','DynamicInt32')) { throw 'Unsupported helper ldelem.i8 operands.' }
+            $arrayCode = Get-DirectValueExpression $array; $indexCode = Get-DirectValueExpression $index
+            $stack.Add([pscustomobject]@{ Kind = 'DynamicInt64'; Value = "(Get-TranslatedInt64ArrayItem -Array ([long[]]($arrayCode)) -Index ([int]($indexCode)))" })
+            continue
+        }
+        if ($op -eq 0x9d) {
+            if ($stack.Count -lt 3) { throw 'Malformed helper stelem.i2 stack.' }
+            $value = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            $index = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            $array = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            if ($array.Kind -eq 'CharArray' -and $index.Kind -eq 'Int32' -and $value.Kind -eq 'Int32') {
+                if ($index.Value -lt 0 -or $index.Value -ge $array.Value.Length -or $value.Value -lt 0 -or $value.Value -gt 65535) { throw 'Helper constant Char array index or value is out of range.' }
+                $array.Value[[int]$index.Value] = [char][int]$value.Value
+            } elseif ($array.Kind -eq 'DynamicInt16Array' -and $index.Kind -in @('Int32','DynamicInt32') -and $value.Kind -in @('Int32','DynamicInt32')) {
+                $arrayCode = Get-DirectValueExpression $array; $indexCode = Get-DirectValueExpression $index; $valueCode = Get-DirectValueExpression $value
+                $Commands.Add("Set-TranslatedInt16ArrayItem -Array ([int16[]]($arrayCode)) -Index ([int]($indexCode)) -Value ([int16](Convert-IlInt16 -Value ([long]($valueCode))))")
+            } elseif ($array.Kind -eq 'DynamicUInt16Array' -and $index.Kind -in @('Int32','DynamicInt32') -and $value.Kind -in @('Int32','DynamicInt32')) {
+                $arrayCode = Get-DirectValueExpression $array; $indexCode = Get-DirectValueExpression $index; $valueCode = Get-DirectValueExpression $value
+                $Commands.Add("Set-TranslatedUInt16ArrayItem -Array ([uint16[]]($arrayCode)) -Index ([int]($indexCode)) -Value ([uint16](Convert-IlUInt16 -Value ([long]($valueCode))))")
+            } else { throw 'Unsupported helper stelem.i2 operands.' }
+            continue
+        }
+        if ($op -eq 0x92) {
+            if ($stack.Count -lt 2) { throw 'Malformed helper ldelem.i2 stack.' }
+            $index = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            $array = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            if ($array.Kind -ne 'DynamicInt16Array' -or $index.Kind -notin @('Int32','DynamicInt32')) { throw 'Unsupported helper ldelem.i2 operands.' }
+            $arrayCode = Get-DirectValueExpression $array; $indexCode = Get-DirectValueExpression $index
+            $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "(Get-TranslatedInt16ArrayItem -Array ([int16[]]($arrayCode)) -Index ([int]($indexCode)))" })
+            continue
+        }
+        if ($op -eq 0x8e) {
+            if ($stack.Count -eq 0) { throw 'Malformed helper array length stack.' }
+            $array = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            if ($array.Kind -in @('StringArrayLiteral','CharArray')) { $stack.Add([pscustomobject]@{ Kind = 'Int32'; Value = $array.Value.Length }); continue }
+            if ($array.Kind -eq 'DynamicObjectArray') { $arrayCode = Get-DirectValueExpression $array; $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "([object[]]($arrayCode)).Length" }); continue }
+            if ($array.Kind -eq 'DynamicStringArray') { $arrayCode = Get-DirectValueExpression $array; $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "([string[]]($arrayCode)).Length" }); continue }
+            if ($array.Kind -eq 'DynamicInt32Array') { $arrayCode = Get-DirectValueExpression $array; $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "([int[]]($arrayCode)).Length" }); continue }
+            if ($array.Kind -eq 'DynamicInt16Array') { $arrayCode = Get-DirectValueExpression $array; $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "([int16[]]($arrayCode)).Length" }); continue }
+            if ($array.Kind -eq 'DynamicUInt16Array') { $arrayCode = Get-DirectValueExpression $array; $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "([uint16[]]($arrayCode)).Length" }); continue }
+            if ($array.Kind -eq 'DynamicSingleArray') { $arrayCode = Get-DirectValueExpression $array; $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "([single[]]($arrayCode)).Length" }); continue }
+            if ($array.Kind -eq 'DynamicDoubleArray') { $arrayCode = Get-DirectValueExpression $array; $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "([double[]]($arrayCode)).Length" }); continue }
+            if ($array.Kind -eq 'DynamicInt64Array') { $arrayCode = Get-DirectValueExpression $array; $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "([long[]]($arrayCode)).Length" }); continue }
+            if ($array.Kind -eq 'DynamicBooleanArray') { $arrayCode = Get-DirectValueExpression $array; $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "([bool[]]($arrayCode)).Length" }); continue }
+            if ($array.Kind -eq 'DynamicByteArray') { $arrayCode = Get-DirectValueExpression $array; $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "([byte[]]($arrayCode)).Length" }); continue }
+            if ($array.Kind -in @('StringArray','DynamicStringArray')) {
+                $arrayCode = if ($array.Kind -eq 'StringArray') { $array.Value } else { Get-DirectValueExpression $array }
+                $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "(Get-TranslatedStringArrayLength -Array ([string[]]($arrayCode)))" }); continue
+            }
+            if ($array.Kind -eq 'DynamicCharArray') { $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "([char[]]($($array.Value))).Length" }); continue }
+            throw 'Unsupported helper array length operand.'
+        }
+        if ($op -eq 0x9a) {
+            if ($stack.Count -lt 2) { throw 'Malformed helper string-array index stack.' }
+            $index = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            $array = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            if ($index.Kind -notin @('Int32','DynamicInt32')) { throw 'Unsupported helper array index type.' }
+            if ($array.Kind -eq 'DynamicObjectArray') {
+                $arrayCode = Get-DirectValueExpression $array; $indexCode = Get-DirectValueExpression $index
+                $stack.Add([pscustomobject]@{ Kind = 'DynamicObject'; Value = "(Get-TranslatedObjectArrayItem -Array ([object[]]($arrayCode)) -Index ([int]($indexCode)))" }); continue
+            }
+            if ($array.Kind -notin @('StringArray','StringArrayLiteral','DynamicStringArray')) { throw 'Unsupported helper string-array index operands.' }
+            $arrayCode = if ($array.Kind -eq 'StringArray') { $array.Value } elseif ($array.Kind -eq 'StringArrayLiteral') { Get-DirectStringArrayExpression $array } else { Get-DirectValueExpression $array }
+            $indexCode = Get-DirectValueExpression $index
+            $stack.Add([pscustomobject]@{ Kind = 'DynamicString'; Value = "(Get-TranslatedStringArrayItem -Array ([string[]]($arrayCode)) -Index ([int]($indexCode)))" }); continue
+        }
+        if ($op -eq 0x93) {
+            if ($stack.Count -lt 2) { throw 'Malformed helper Char-array index stack.' }
+            $index = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            $array = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            if ($index.Kind -notin @('Int32','DynamicInt32')) { throw 'Unsupported helper Char-array index operands.' }
+            if ($array.Kind -eq 'DynamicUInt16Array') {
+                $arrayCode = Get-DirectValueExpression $array; $indexCode = Get-DirectValueExpression $index
+                $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "(Get-TranslatedUInt16ArrayItem -Array ([uint16[]]($arrayCode)) -Index ([int]($indexCode)))" }); continue
+            }
+            if ($array.Kind -notin @('CharArray','DynamicCharArray')) { throw 'Unsupported helper Char-array index operands.' }
+            if ($array.Kind -eq 'CharArray' -and $index.Kind -eq 'Int32') {
+                if ($index.Value -lt 0 -or $index.Value -ge $array.Value.Length) { throw 'Helper constant Char-array index is out of range.' }
+                $stack.Add([pscustomobject]@{ Kind = 'Int32'; Value = [int][char]$array.Value[[int]$index.Value] }); continue
+            }
+            $arrayCode = if ($array.Kind -eq 'CharArray') { Get-DirectCharArrayExpression $array } else { Get-DirectValueExpression $array }
+            $indexCode = Get-DirectValueExpression $index
+            $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "(Get-TranslatedCharArrayItem -Array ([char[]]($arrayCode)) -Index ([int]($indexCode)))" }); continue
+        }
+        if ($op -in @(0x58,0x59,0x5a,0x5b,0x5d,0xfe01,0xfe02,0xfe04)) {
+            if ($stack.Count -lt 2) { throw 'Malformed helper binary operation stack.' }
+            $right = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            $left = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            if ($op -eq 0xfe01) {
+                if ($left.Kind -in @('String','DynamicString') -and $right.Kind -in @('String','DynamicString')) {
+                    $leftCode = Get-DirectValueExpression $left; $rightCode = Get-DirectValueExpression $right
+                    $stack.Add([pscustomobject]@{ Kind = 'DynamicBoolean'; Value = "[string]::Equals([string]($leftCode),[string]($rightCode),[StringComparison]::Ordinal)" }); continue
+                }
+                $leftCode = Get-DirectValueExpression $left; $rightCode = Get-DirectValueExpression $right
+                if ($left.Kind -in @('Boolean','DynamicBoolean')) { $leftCode = "([int]([bool]($leftCode)))" }
+                if ($right.Kind -in @('Boolean','DynamicBoolean')) { $rightCode = "([int]([bool]($rightCode)))" }
+                $stack.Add([pscustomobject]@{ Kind = 'DynamicBoolean'; Value = "(([long]($leftCode)) -eq ([long]($rightCode)))" }); continue
+            }
+            if ($op -in @(0xfe02,0xfe04)) {
+                if ($left.Kind -notin @('Int32','DynamicInt32','Int64','DynamicInt64','Single','DynamicSingle','Double','DynamicDouble') -or $right.Kind -notin @('Int32','DynamicInt32','Int64','DynamicInt64','Single','DynamicSingle','Double','DynamicDouble')) { throw 'Unsupported helper comparison operands.' }
+                $operator = if ($op -eq 0xfe02) { '-gt' } else { '-lt' }
+                $leftCode = Get-DirectValueExpression $left; $rightCode = Get-DirectValueExpression $right
+                $numberType = if ($left.Kind -in @('Double','DynamicDouble') -or $right.Kind -in @('Double','DynamicDouble')) { 'double' } elseif ($left.Kind -in @('Single','DynamicSingle') -or $right.Kind -in @('Single','DynamicSingle')) { 'single' } else { 'long' }
+                $stack.Add([pscustomobject]@{ Kind = 'DynamicBoolean'; Value = "(([$numberType]($leftCode)) $operator ([$numberType]($rightCode)))" }); continue
+            }
+            if ($left.Kind -in @('Single','DynamicSingle','Double','DynamicDouble') -or $right.Kind -in @('Single','DynamicSingle','Double','DynamicDouble')) {
+                $operator = switch ($op) { 0x58 { '+' } 0x59 { '-' } 0x5a { '*' } 0x5b { '/' } 0x5d { '%' } }
+                if (-not $operator) { throw 'Unsupported helper floating-point binary operation.' }
+                $stack.Add((Invoke-DirectFloatingBinary -Left $left -Right $right -Operator $operator)); continue
+            }
+            if ($left.Kind -notin @('Int32','DynamicInt32','Int64','DynamicInt64') -or $right.Kind -notin @('Int32','DynamicInt32','Int64','DynamicInt64')) { throw 'Unsupported helper arithmetic operands.' }
+            $leftCode = Get-DirectValueExpression $left; $rightCode = Get-DirectValueExpression $right
+            if ($op -in @(0x5b,0x5d)) {
+                if ($left.Kind -in @('Int64','DynamicInt64') -or $right.Kind -in @('Int64','DynamicInt64')) {
+                    $helperNumericKind = 'DynamicInt64'
+                    $helperNumericExpression = if ($op -eq 0x5b) { "(Invoke-IlInt64Divide -Left ([long]($leftCode)) -Right ([long]($rightCode)))" } else { "(Invoke-IlInt64Remainder -Left ([long]($leftCode)) -Right ([long]($rightCode)))" }
+                } else {
+                    $helperNumericKind = 'DynamicInt32'
+                    $helperNumericExpression = if ($op -eq 0x5b) { "(Invoke-IlInt32Divide -Left ([int]($leftCode)) -Right ([int]($rightCode)))" } else { "(Invoke-IlInt32Remainder -Left ([int]($leftCode)) -Right ([int]($rightCode)))" }
+                }
+                $stack.Add([pscustomobject]@{ Kind = $helperNumericKind; Value = $helperNumericExpression }); continue
+            }
+            $operator = switch ($op) { 0x58 { '+' } 0x59 { '-' } 0x5a { '*' } 0x5b { '/' } 0x5d { '%' } }
+            if ($left.Kind -in @('Int64','DynamicInt64') -or $right.Kind -in @('Int64','DynamicInt64')) {
+                $stack.Add([pscustomobject]@{ Kind = 'DynamicInt64'; Value = "(Convert-IlInt64 ([System.Numerics.BigInteger]($leftCode) $operator [System.Numerics.BigInteger]($rightCode)))" })
+            } else {
+                $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "(Convert-IlInt32 (([long]($leftCode)) $operator ([long]($rightCode))))" })
+            }
+            continue
+        }
+        if ($op -eq 0x69) { continue } # conv.i4 is a no-op for Int32 values.
+        if ($op -eq 0x68) {
+            if ($stack.Count -eq 0) { throw 'Malformed helper conv.i2 stack.' }
+            $value = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            if ($value.Kind -eq 'Int32') { $stack.Add([pscustomobject]@{ Kind = 'Int32'; Value = [BitConverter]::ToInt16([BitConverter]::GetBytes([int]$value.Value), 0) }) }
+            elseif ($value.Kind -eq 'DynamicInt32') { $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "(Convert-IlInt16 -Value ([long]($($value.Value))))" }) }
+            else { throw 'Unsupported helper conv.i2 input type.' }
+            continue
+        }
+        if ($op -eq 0x6a) {
+            if ($stack.Count -eq 0) { throw 'Malformed helper conv.i8 stack.' }
+            $value = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            if ($value.Kind -eq 'Int32') { $stack.Add([pscustomobject]@{ Kind = 'Int64'; Value = [long]$value.Value }) }
+            elseif ($value.Kind -eq 'DynamicInt32') { $stack.Add([pscustomobject]@{ Kind = 'DynamicInt64'; Value = "[long]($($value.Value))" }) }
+            elseif ($value.Kind -in @('Int64','DynamicInt64')) { $stack.Add($value) }
+            else { throw 'Unsupported helper conv.i8 input type.' }
+            continue
+        }
+        if ($op -in @(0x6b,0x6c,0x76)) {
+            if ($stack.Count -eq 0) { throw 'Malformed helper floating-point conversion stack.' }
+            $value = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            $targetKind = if ($op -eq 0x6b) { 'Single' } else { 'Double' }
+            $targetType = if ($targetKind -eq 'Single') { 'single' } else { 'double' }
+            if ($value.Kind -in @('Int32','Int64','UInt64','Single','Double')) {
+                $convertedNumber = if ($targetKind -eq 'Single') { [single]$value.Value } else { [double]$value.Value }
+                $stack.Add([pscustomobject]@{ Kind = $targetKind; Value = $convertedNumber })
+            }
+            elseif ($value.Kind -like 'Dynamic*') { $stack.Add([pscustomobject]@{ Kind = ('Dynamic' + $targetKind); Value = "[$targetType]($(Get-DirectValueExpression $value))" }) }
+            else { throw ('Unsupported helper floating-point conversion input kind: {0}.' -f $value.Kind) }
+            continue
+        }
+        if ($op -eq 0x65) {
+            if ($stack.Count -eq 0) { throw 'Malformed helper negation stack.' }
+            $value = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+            if ($value.Kind -in @('Single','DynamicSingle','Double','DynamicDouble')) {
+                $targetType = if ($value.Kind -in @('Single','DynamicSingle')) { 'single' } else { 'double' }
+                $targetKind = if ($targetType -eq 'single') { 'Single' } else { 'Double' }
+                if ($value.Kind -like 'Dynamic*') { $targetKind = 'Dynamic' + $targetKind }
+                if ($targetKind -like 'Dynamic*') { $stack.Add([pscustomobject]@{ Kind = $targetKind; Value = "[$targetType](-[$targetType]($(Get-DirectValueExpression $value)))" }) }
+                else { $stack.Add([pscustomobject]@{ Kind = $targetKind; Value = -$value.Value }) }
+                continue
+            }
+            throw ('Unsupported helper negation kind: {0}.' -f $value.Kind)
+        }
+        if ($op -eq 0x2a) {
+            if ($Method.ReturnType.FullName -eq 'System.Void') {
+                if ($stack.Count -ne 0) { throw 'Unsupported void helper return stack shape.' }
+                return [pscustomobject]@{ Kind = 'Void'; Value = $null }
+            }
+            if ($stack.Count -ne 1) { throw 'Unsupported helper return stack shape.' }
+            return $stack[0]
+        }
+        throw ('Unsupported helper IL opcode 0x{0:X2}.' -f $op)
+    }
+    throw 'Helper method has no return instruction.'
+}
+
 function Convert-SimpleManagedEntryPoint {
     param([Parameter(Mandatory = $true)][string] $AssemblyPath)
+
+    $script:DirectHelperTemporaryIndex = 0
 
     # Reflection-only loading reads CLI metadata and method bodies; it does not execute the target assembly.
     $assembly = [Reflection.Assembly]::ReflectionOnlyLoadFrom($AssemblyPath)
@@ -124,11 +1443,18 @@ function Convert-SimpleManagedEntryPoint {
     if ($null -eq $body) { throw 'The entry point has no readable managed method body.' }
     $il = $body.GetILAsByteArray()
     if ($null -eq $il -or $il.Length -eq 0) { throw 'The managed entry point contains no IL.' }
+    $loopAnalysis = Get-ManagedLoopLocalIndexes -IL $il
+    $runtimeLoopLocals = $loopAnalysis.LocalIndexes
+    $runtimeLoopBreakOffsets = $loopAnalysis.BreakBranchOffsets
+    $runtimeLoopContinueOffsets = $loopAnalysis.ContinueBranchOffsets
 
     $output = New-Object 'System.Collections.Generic.List[string]'
     $stack = New-Object 'System.Collections.Generic.List[object]'
     $locals = New-Object 'System.Collections.Generic.List[object]'
     $conditionalEnds = New-Object 'System.Collections.Generic.List[object]'
+    $offsetOutputPositions = @{}
+    $translatedLoopHeaders = @{}
+    $pendingPreTestBranches = @{}
     $nextTemporary = 0
     if (-not $body.InitLocals -and $body.LocalVariables.Count -gt 0) {
         throw 'Unsupported IL: the entry point uses uninitialized local variables.'
@@ -136,11 +1462,27 @@ function Convert-SimpleManagedEntryPoint {
     foreach ($local in $body.LocalVariables) {
         switch ($local.LocalType.FullName) {
             'System.Int32' { $locals.Add([pscustomobject]@{ Kind = 'Int32'; Value = 0 }) }
+            'System.Int16' { $locals.Add([pscustomobject]@{ Kind = 'Int32'; Value = 0 }) }
+            'System.UInt16' { $locals.Add([pscustomobject]@{ Kind = 'Int32'; Value = 0 }) }
+            'System.Single' { $locals.Add([pscustomobject]@{ Kind = 'Single'; Value = [single]0 }) }
+            'System.Double' { $locals.Add([pscustomobject]@{ Kind = 'Double'; Value = [double]0 }) }
             'System.Int64' { $locals.Add([pscustomobject]@{ Kind = 'Int64'; Value = [long]0 }) }
+            'System.StringComparison' { $locals.Add([pscustomobject]@{ Kind = 'Int32'; Value = 0 }) }
             'System.UInt64' { $locals.Add([pscustomobject]@{ Kind = 'UInt64'; Value = [uint64]0 }) }
             'System.String' { $locals.Add([pscustomobject]@{ Kind = 'String'; Value = '' }) }
             'System.Boolean' { $locals.Add([pscustomobject]@{ Kind = 'Boolean'; Value = $false }) }
+            'System.Char' { $locals.Add([pscustomobject]@{ Kind = 'Int32'; Value = 0 }) }
             'System.Char[]' { $locals.Add([pscustomobject]@{ Kind = 'CharArray'; Value = $null }) }
+            'System.String[]' { $locals.Add([pscustomobject]@{ Kind = 'DynamicStringArray'; Value = '$null' }) }
+            'System.Object[]' { $locals.Add([pscustomobject]@{ Kind = 'DynamicObjectArray'; Value = '$null' }) }
+            'System.Int32[]' { $locals.Add([pscustomobject]@{ Kind = 'DynamicInt32Array'; Value = '$null' }) }
+            'System.Int64[]' { $locals.Add([pscustomobject]@{ Kind = 'DynamicInt64Array'; Value = '$null' }) }
+            'System.Boolean[]' { $locals.Add([pscustomobject]@{ Kind = 'DynamicBooleanArray'; Value = '$null' }) }
+            'System.Byte[]' { $locals.Add([pscustomobject]@{ Kind = 'DynamicByteArray'; Value = '$null' }) }
+            'System.Int16[]' { $locals.Add([pscustomobject]@{ Kind = 'DynamicInt16Array'; Value = '$null' }) }
+            'System.UInt16[]' { $locals.Add([pscustomobject]@{ Kind = 'DynamicUInt16Array'; Value = '$null' }) }
+            'System.Single[]' { $locals.Add([pscustomobject]@{ Kind = 'DynamicSingleArray'; Value = '$null' }) }
+            'System.Double[]' { $locals.Add([pscustomobject]@{ Kind = 'DynamicDoubleArray'; Value = '$null' }) }
             default { throw ('Unsupported IL local type: {0}.' -f $local.LocalType.FullName) }
         }
     }
@@ -148,10 +1490,11 @@ function Convert-SimpleManagedEntryPoint {
     $returned = $false
     $steps = 0
     while ($offset -lt $il.Length) {
-        while ($conditionalEnds.Count -gt 0 -and $conditionalEnds[$conditionalEnds.Count - 1].EndOffset -eq $offset) {
+        while ($conditionalEnds.Count -gt 0 -and $conditionalEnds[$conditionalEnds.Count - 1].EndOffset -eq $offset -and -not $pendingPreTestBranches.ContainsKey([string]$offset)) {
             $output.Add('}')
             $conditionalEnds.RemoveAt($conditionalEnds.Count - 1)
         }
+        if (-not $offsetOutputPositions.ContainsKey([string]$offset)) { $offsetOutputPositions[[string]$offset] = $output.Count }
         $steps++
         if ($steps -gt 100000) { throw 'Static IL evaluation exceeded its 100,000-instruction limit.' }
         $op = [int]$il[$offset]
@@ -165,10 +1508,19 @@ function Convert-SimpleManagedEntryPoint {
         # Resolve branches using only values already known to the static evaluator.
         if ($op -ge 0x2b -and $op -le 0x37) {
             if ($offset -ge $il.Length) { throw 'Malformed short branch operand.' }
+            $branchInstructionOffset = $offset - 1
             $delta = [int]$il[$offset]
             if ($delta -ge 128) { $delta -= 256 }
             $offset++
             $branchOp = $op + 0x0d
+            if ($branchOp -eq 0x38 -and $runtimeLoopContinueOffsets.ContainsKey([string]$branchInstructionOffset)) {
+                $output.Add('continue')
+                continue
+            }
+            if ($branchOp -eq 0x38 -and $runtimeLoopBreakOffsets.ContainsKey([string]$branchInstructionOffset)) {
+                $output.Add('break')
+                continue
+            }
             $takeBranch = $false
             $runtimeConditionCode = $null
             if ($branchOp -eq 0x38) { $takeBranch = $true }
@@ -187,12 +1539,14 @@ function Convert-SimpleManagedEntryPoint {
                 if ($stack.Count -lt 2) { throw 'Malformed IL: evaluation stack underflow at comparison branch.' }
                 $right = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
                 $left = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
-                if ($left.Kind -in @('Int32','DynamicInt32','Int64','DynamicInt64') -and $right.Kind -in @('Int32','DynamicInt32','Int64','DynamicInt64') -and ($left.Kind -like 'Dynamic*' -or $right.Kind -like 'Dynamic*')) {
+                if ($left.Kind -in @('Int32','DynamicInt32','Int64','DynamicInt64','Single','DynamicSingle','Double','DynamicDouble') -and $right.Kind -in @('Int32','DynamicInt32','Int64','DynamicInt64','Single','DynamicSingle','Double','DynamicDouble') -and ($left.Kind -like 'Dynamic*' -or $right.Kind -like 'Dynamic*')) {
                     $leftCode = if ($left.Kind -like 'Dynamic*') { $left.Value } else { [string]$left.Value }
                     $rightCode = if ($right.Kind -like 'Dynamic*') { $right.Value } else { [string]$right.Value }
+                    $isFloatingBranch = $left.Kind -in @('Single','DynamicSingle','Double','DynamicDouble') -or $right.Kind -in @('Single','DynamicSingle','Double','DynamicDouble')
+                    $isDoubleBranch = $left.Kind -in @('Double','DynamicDouble') -or $right.Kind -in @('Double','DynamicDouble')
                     $isInt64Branch = $left.Kind -in @('Int64','DynamicInt64') -or $right.Kind -in @('Int64','DynamicInt64')
-                    $operandType = if ($isInt64Branch) { 'long' } else { 'int' }
-                    if ($branchOp -ge 0x41 -and $branchOp -le 0x44) {
+                    $operandType = if ($isFloatingBranch) { if ($isDoubleBranch) { 'double' } else { 'single' } } elseif ($isInt64Branch) { 'long' } else { 'int' }
+                    if (-not $isFloatingBranch -and $branchOp -ge 0x41 -and $branchOp -le 0x44) {
                         if ($isInt64Branch) {
                             $leftCode = "[BitConverter]::ToUInt64([BitConverter]::GetBytes([long]($leftCode)),0)"
                             $rightCode = "[BitConverter]::ToUInt64([BitConverter]::GetBytes([long]($rightCode)),0)"
@@ -210,9 +1564,9 @@ function Convert-SimpleManagedEntryPoint {
                     if ($left.Kind -ne $right.Kind) { throw 'Unsupported IL: branch compares values of different types.' }
                     if ($left.Kind -like 'Dynamic*') { throw 'Unsupported IL: runtime-dependent branch conditions are not statically translated.' }
                     if ($branchOp -ge 0x3c -and $branchOp -le 0x3f -or $branchOp -ge 0x41 -and $branchOp -le 0x44) {
-                        if ($left.Kind -ne 'Int32') { throw 'Unsupported IL: ordered branch comparisons require Int32 values.' }
+                        if ($left.Kind -ne 'Int32' -and $left.Kind -notin @('Single','Double')) { throw 'Unsupported IL: ordered branch comparisons require numeric values.' }
                     }
-                    if ($branchOp -ge 0x41 -and $branchOp -le 0x44) {
+                    if ($left.Kind -notin @('Single','Double') -and $branchOp -ge 0x41 -and $branchOp -le 0x44) {
                         $leftValue = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$left.Value), 0)
                         $rightValue = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$right.Value), 0)
                     } else { $leftValue = $left.Value; $rightValue = $right.Value }
@@ -234,10 +1588,70 @@ function Convert-SimpleManagedEntryPoint {
             }
             if ($runtimeConditionCode) {
                 $targetOffset = $offset + $delta
-                if ($targetOffset -le $offset -or $targetOffset -gt $il.Length) { throw 'Unsupported IL: runtime conditional branches must be forward branches.' }
-                $predicate = if ($branchOp -eq 0x39) { $runtimeConditionCode } else { "-not ($runtimeConditionCode)" }
-                $output.Add("if ($predicate) {")
-                $conditionalEnds.Add([pscustomobject]@{ EndOffset = $targetOffset; HasElse = $false })
+                $branchTakenPredicate = if ($branchOp -eq 0x39) { "-not ($runtimeConditionCode)" } else { $runtimeConditionCode }
+                if ($runtimeLoopBreakOffsets.ContainsKey([string]$branchInstructionOffset)) {
+                    $output.Add("if ($branchTakenPredicate) { break }")
+                    continue
+                }
+                if ($targetOffset -gt $offset) {
+                    if ($targetOffset -gt $il.Length) { throw 'Malformed IL branch target.' }
+                    $predicate = "-not ($branchTakenPredicate)"
+                    $output.Add("if ($predicate) {")
+                    $conditionalEnds.Add([pscustomobject]@{ EndOffset = $targetOffset; HasElse = $false })
+                } else {
+                    $predicate = $branchTakenPredicate
+                    $loopKey = [string]$targetOffset
+                    if ($targetOffset -lt 0 -or -not $offsetOutputPositions.ContainsKey($loopKey)) { throw 'Unsupported IL: backward branch target could not be mapped to a PowerShell loop body.' }
+                    if ($translatedLoopHeaders.ContainsKey($loopKey)) { throw 'Unsupported IL: multiple runtime back edges to the same loop header are not supported.' }
+                    $preTestTargets = @($pendingPreTestBranches.Keys | Where-Object { ([int]$_ -gt $targetOffset) -and ([int]$_ -le $branchInstructionOffset) } | Sort-Object { [int]$_ } -Descending)
+                    $hasPreTest = $preTestTargets.Count -gt 0
+                    if ($hasPreTest) {
+                        $preTestOffset = [int]$preTestTargets[0]
+                        [void]$pendingPreTestBranches.Remove([string]$preTestOffset)
+                        for ($conditionalIndex = $conditionalEnds.Count - 1; $conditionalIndex -ge 0; $conditionalIndex--) {
+                            if ($conditionalEnds[$conditionalIndex].EndOffset -eq $preTestOffset) { $conditionalEnds[$conditionalIndex].EndOffset = $offset; break }
+                        }
+                    }
+                    $preTestCommands = New-Object 'System.Collections.Generic.List[string]'
+                    if ($hasPreTest -and $offsetOutputPositions.ContainsKey([string]$preTestOffset) -and $offsetOutputPositions.ContainsKey([string]$branchInstructionOffset)) {
+                        $preTestStartIndex = [int]$offsetOutputPositions[[string]$preTestOffset]
+                        $preTestEndIndex = [int]$offsetOutputPositions[[string]$branchInstructionOffset]
+                        for ($copyIndex = $preTestStartIndex; $copyIndex -lt $preTestEndIndex; $copyIndex++) { $preTestCommands.Add([string]$output[$copyIndex]) }
+                    }
+                    $loopPredicate = $predicate
+                    if ($hasPreTest) {
+                        $conditionLocalMatch = [regex]::Match($predicate, '\$script:TranslatedLocal\d+')
+                        if ($conditionLocalMatch.Success) {
+                            $conditionLocalName = $conditionLocalMatch.Value
+                            foreach ($preTestCommand in $preTestCommands) {
+                                $conditionAssignmentPrefix = $conditionLocalName + ' = '
+                                if ($preTestCommand.StartsWith($conditionAssignmentPrefix, [StringComparison]::Ordinal)) {
+                                    $conditionExpression = $preTestCommand.Substring($conditionAssignmentPrefix.Length)
+                                    $loopPredicate = $predicate.Replace($conditionLocalName, "($conditionExpression)")
+                                }
+                            }
+                        }
+                    }
+                    $insertPosition = [int]$offsetOutputPositions[$loopKey]
+                    foreach ($preTestCommand in $preTestCommands) {
+                        $output.Insert($insertPosition, $preTestCommand)
+                        foreach ($mappedOffset in @($offsetOutputPositions.Keys)) {
+                            if ($offsetOutputPositions[$mappedOffset] -ge $insertPosition) { $offsetOutputPositions[$mappedOffset]++ }
+                        }
+                        $insertPosition++
+                    }
+                    $loopOpening = if ($hasPreTest) { "while ($loopPredicate) {" } else { 'do {' }
+                    $output.Insert($insertPosition, $loopOpening)
+                    foreach ($mappedOffset in @($offsetOutputPositions.Keys)) {
+                        if ($offsetOutputPositions[$mappedOffset] -ge $insertPosition) { $offsetOutputPositions[$mappedOffset]++ }
+                    }
+                    $translatedLoopHeaders[$loopKey] = $true
+                    if ($hasPreTest) { $output.Add('}') } else { $output.Add("} while ($predicate)") }
+                }
+                continue
+            }
+            if ($runtimeLoopBreakOffsets.ContainsKey([string]$branchInstructionOffset)) {
+                if ($takeBranch) { $output.Add('break') }
                 continue
             }
             if ($branchOp -eq 0x38 -and $conditionalEnds.Count -gt 0) {
@@ -253,6 +1667,14 @@ function Convert-SimpleManagedEntryPoint {
                     continue
                 }
             }
+            if ($branchOp -eq 0x38) {
+                $preTestTarget = $offset + $delta
+                if ($preTestTarget -lt 0 -or $preTestTarget -gt $il.Length) { throw 'Malformed IL branch target.' }
+                if ($preTestTarget -gt $offset) {
+                    $pendingPreTestBranches[[string]$preTestTarget] = $true
+                    continue
+                }
+            }
             if ($takeBranch) {
                 $targetOffset = $offset + $delta
                 if ($targetOffset -lt 0 -or $targetOffset -gt $il.Length) { throw 'Malformed IL branch target.' }
@@ -262,9 +1684,18 @@ function Convert-SimpleManagedEntryPoint {
         }
         if ($op -ge 0x38 -and $op -le 0x44) {
             if (($offset + 4) -gt $il.Length) { throw 'Malformed long branch operand.' }
+            $branchInstructionOffset = $offset - 1
             $delta = [BitConverter]::ToInt32($il, $offset)
             $offset += 4
             $branchOp = $op
+            if ($branchOp -eq 0x38 -and $runtimeLoopContinueOffsets.ContainsKey([string]$branchInstructionOffset)) {
+                $output.Add('continue')
+                continue
+            }
+            if ($branchOp -eq 0x38 -and $runtimeLoopBreakOffsets.ContainsKey([string]$branchInstructionOffset)) {
+                $output.Add('break')
+                continue
+            }
             $takeBranch = $false
             $runtimeConditionCode = $null
             if ($branchOp -eq 0x38) { $takeBranch = $true }
@@ -283,12 +1714,14 @@ function Convert-SimpleManagedEntryPoint {
                 if ($stack.Count -lt 2) { throw 'Malformed IL: evaluation stack underflow at comparison branch.' }
                 $right = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
                 $left = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
-                if ($left.Kind -in @('Int32','DynamicInt32','Int64','DynamicInt64') -and $right.Kind -in @('Int32','DynamicInt32','Int64','DynamicInt64') -and ($left.Kind -like 'Dynamic*' -or $right.Kind -like 'Dynamic*')) {
+                if ($left.Kind -in @('Int32','DynamicInt32','Int64','DynamicInt64','Single','DynamicSingle','Double','DynamicDouble') -and $right.Kind -in @('Int32','DynamicInt32','Int64','DynamicInt64','Single','DynamicSingle','Double','DynamicDouble') -and ($left.Kind -like 'Dynamic*' -or $right.Kind -like 'Dynamic*')) {
                     $leftCode = if ($left.Kind -like 'Dynamic*') { $left.Value } else { [string]$left.Value }
                     $rightCode = if ($right.Kind -like 'Dynamic*') { $right.Value } else { [string]$right.Value }
+                    $isFloatingBranch = $left.Kind -in @('Single','DynamicSingle','Double','DynamicDouble') -or $right.Kind -in @('Single','DynamicSingle','Double','DynamicDouble')
+                    $isDoubleBranch = $left.Kind -in @('Double','DynamicDouble') -or $right.Kind -in @('Double','DynamicDouble')
                     $isInt64Branch = $left.Kind -in @('Int64','DynamicInt64') -or $right.Kind -in @('Int64','DynamicInt64')
-                    $operandType = if ($isInt64Branch) { 'long' } else { 'int' }
-                    if ($branchOp -ge 0x41 -and $branchOp -le 0x44) {
+                    $operandType = if ($isFloatingBranch) { if ($isDoubleBranch) { 'double' } else { 'single' } } elseif ($isInt64Branch) { 'long' } else { 'int' }
+                    if (-not $isFloatingBranch -and $branchOp -ge 0x41 -and $branchOp -le 0x44) {
                         if ($isInt64Branch) {
                             $leftCode = "[BitConverter]::ToUInt64([BitConverter]::GetBytes([long]($leftCode)),0)"
                             $rightCode = "[BitConverter]::ToUInt64([BitConverter]::GetBytes([long]($rightCode)),0)"
@@ -306,9 +1739,9 @@ function Convert-SimpleManagedEntryPoint {
                     if ($left.Kind -ne $right.Kind) { throw 'Unsupported IL: branch compares values of different types.' }
                     if ($left.Kind -like 'Dynamic*') { throw 'Unsupported IL: runtime-dependent branch conditions are not statically translated.' }
                     if ($branchOp -ge 0x3c -and $branchOp -le 0x3f -or $branchOp -ge 0x41 -and $branchOp -le 0x44) {
-                        if ($left.Kind -ne 'Int32') { throw 'Unsupported IL: ordered branch comparisons require Int32 values.' }
+                        if ($left.Kind -ne 'Int32' -and $left.Kind -notin @('Single','Double')) { throw 'Unsupported IL: ordered branch comparisons require numeric values.' }
                     }
-                    if ($branchOp -ge 0x41 -and $branchOp -le 0x44) {
+                    if ($left.Kind -notin @('Single','Double') -and $branchOp -ge 0x41 -and $branchOp -le 0x44) {
                         $leftValue = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$left.Value), 0)
                         $rightValue = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$right.Value), 0)
                     } else { $leftValue = $left.Value; $rightValue = $right.Value }
@@ -330,10 +1763,70 @@ function Convert-SimpleManagedEntryPoint {
             }
             if ($runtimeConditionCode) {
                 $targetOffset = $offset + $delta
-                if ($targetOffset -le $offset -or $targetOffset -gt $il.Length) { throw 'Unsupported IL: runtime conditional branches must be forward branches.' }
-                $predicate = if ($branchOp -eq 0x39) { $runtimeConditionCode } else { "-not ($runtimeConditionCode)" }
-                $output.Add("if ($predicate) {")
-                $conditionalEnds.Add([pscustomobject]@{ EndOffset = $targetOffset; HasElse = $false })
+                $branchTakenPredicate = if ($branchOp -eq 0x39) { "-not ($runtimeConditionCode)" } else { $runtimeConditionCode }
+                if ($runtimeLoopBreakOffsets.ContainsKey([string]$branchInstructionOffset)) {
+                    $output.Add("if ($branchTakenPredicate) { break }")
+                    continue
+                }
+                if ($targetOffset -gt $offset) {
+                    if ($targetOffset -gt $il.Length) { throw 'Malformed IL branch target.' }
+                    $predicate = "-not ($branchTakenPredicate)"
+                    $output.Add("if ($predicate) {")
+                    $conditionalEnds.Add([pscustomobject]@{ EndOffset = $targetOffset; HasElse = $false })
+                } else {
+                    $predicate = $branchTakenPredicate
+                    $loopKey = [string]$targetOffset
+                    if ($targetOffset -lt 0 -or -not $offsetOutputPositions.ContainsKey($loopKey)) { throw 'Unsupported IL: backward branch target could not be mapped to a PowerShell loop body.' }
+                    if ($translatedLoopHeaders.ContainsKey($loopKey)) { throw 'Unsupported IL: multiple runtime back edges to the same loop header are not supported.' }
+                    $preTestTargets = @($pendingPreTestBranches.Keys | Where-Object { ([int]$_ -gt $targetOffset) -and ([int]$_ -le $branchInstructionOffset) } | Sort-Object { [int]$_ } -Descending)
+                    $hasPreTest = $preTestTargets.Count -gt 0
+                    if ($hasPreTest) {
+                        $preTestOffset = [int]$preTestTargets[0]
+                        [void]$pendingPreTestBranches.Remove([string]$preTestOffset)
+                        for ($conditionalIndex = $conditionalEnds.Count - 1; $conditionalIndex -ge 0; $conditionalIndex--) {
+                            if ($conditionalEnds[$conditionalIndex].EndOffset -eq $preTestOffset) { $conditionalEnds[$conditionalIndex].EndOffset = $offset; break }
+                        }
+                    }
+                    $preTestCommands = New-Object 'System.Collections.Generic.List[string]'
+                    if ($hasPreTest -and $offsetOutputPositions.ContainsKey([string]$preTestOffset) -and $offsetOutputPositions.ContainsKey([string]$branchInstructionOffset)) {
+                        $preTestStartIndex = [int]$offsetOutputPositions[[string]$preTestOffset]
+                        $preTestEndIndex = [int]$offsetOutputPositions[[string]$branchInstructionOffset]
+                        for ($copyIndex = $preTestStartIndex; $copyIndex -lt $preTestEndIndex; $copyIndex++) { $preTestCommands.Add([string]$output[$copyIndex]) }
+                    }
+                    $loopPredicate = $predicate
+                    if ($hasPreTest) {
+                        $conditionLocalMatch = [regex]::Match($predicate, '\$script:TranslatedLocal\d+')
+                        if ($conditionLocalMatch.Success) {
+                            $conditionLocalName = $conditionLocalMatch.Value
+                            foreach ($preTestCommand in $preTestCommands) {
+                                $conditionAssignmentPrefix = $conditionLocalName + ' = '
+                                if ($preTestCommand.StartsWith($conditionAssignmentPrefix, [StringComparison]::Ordinal)) {
+                                    $conditionExpression = $preTestCommand.Substring($conditionAssignmentPrefix.Length)
+                                    $loopPredicate = $predicate.Replace($conditionLocalName, "($conditionExpression)")
+                                }
+                            }
+                        }
+                    }
+                    $insertPosition = [int]$offsetOutputPositions[$loopKey]
+                    foreach ($preTestCommand in $preTestCommands) {
+                        $output.Insert($insertPosition, $preTestCommand)
+                        foreach ($mappedOffset in @($offsetOutputPositions.Keys)) {
+                            if ($offsetOutputPositions[$mappedOffset] -ge $insertPosition) { $offsetOutputPositions[$mappedOffset]++ }
+                        }
+                        $insertPosition++
+                    }
+                    $loopOpening = if ($hasPreTest) { "while ($loopPredicate) {" } else { 'do {' }
+                    $output.Insert($insertPosition, $loopOpening)
+                    foreach ($mappedOffset in @($offsetOutputPositions.Keys)) {
+                        if ($offsetOutputPositions[$mappedOffset] -ge $insertPosition) { $offsetOutputPositions[$mappedOffset]++ }
+                    }
+                    $translatedLoopHeaders[$loopKey] = $true
+                    if ($hasPreTest) { $output.Add('}') } else { $output.Add("} while ($predicate)") }
+                }
+                continue
+            }
+            if ($runtimeLoopBreakOffsets.ContainsKey([string]$branchInstructionOffset)) {
+                if ($takeBranch) { $output.Add('break') }
                 continue
             }
             if ($branchOp -eq 0x38 -and $conditionalEnds.Count -gt 0) {
@@ -346,6 +1839,14 @@ function Convert-SimpleManagedEntryPoint {
                     $activeConditional.HasElse = $true
                     $activeConditional.EndOffset = $jumpTarget
                     $offset = $elseOffset
+                    continue
+                }
+            }
+            if ($branchOp -eq 0x38) {
+                $preTestTarget = $offset + $delta
+                if ($preTestTarget -lt 0 -or $preTestTarget -gt $il.Length) { throw 'Malformed IL branch target.' }
+                if ($preTestTarget -gt $offset) {
+                    $pendingPreTestBranches[[string]$preTestTarget] = $true
                     continue
                 }
             }
@@ -377,11 +1878,27 @@ function Convert-SimpleManagedEntryPoint {
                 if (-not $hasStringArguments) { throw 'Unsupported IL: ldarg.0 is only translated for Main(string[] args).' }
                 $stack.Add([pscustomobject]@{ Kind = 'StringArray'; Value = '$script:TranslatedArguments' }); continue
             }
+            0x14 { # ldnull
+                $stack.Add([pscustomobject]@{ Kind = 'String'; Value = $null }); continue
+            }
             0x72 { # ldstr <metadata token>
                 if (($offset + 4) -gt $il.Length) { throw 'Malformed IL string token.' }
                 $token = [BitConverter]::ToInt32($il, $offset)
                 $offset += 4
                 $stack.Add([pscustomobject]@{ Kind = 'String'; Value = $entry.Module.ResolveString($token) })
+                continue
+            }
+            0x8c { # box value types; PowerShell boxes value arguments at the call boundary.
+                if (($offset + 4) -gt $il.Length -or $stack.Count -eq 0) { throw 'Malformed IL box token.' }
+                $token = [BitConverter]::ToInt32($il, $offset); $offset += 4
+                $boxedType = $entry.Module.ResolveType($token)
+                if ($boxedType.FullName -notin @('System.Int32','System.Int64','System.Boolean','System.Char','System.Single','System.Double')) { throw ('Unsupported boxed value type: {0}.' -f $boxedType.FullName) }
+                if ($boxedType.FullName -eq 'System.Boolean') {
+                    $boxedValue = $stack[$stack.Count - 1]
+                    if ($boxedValue.Kind -eq 'Int32') { $stack[$stack.Count - 1] = [pscustomobject]@{ Kind = 'Boolean'; Value = ([int]$boxedValue.Value -ne 0) } }
+                    elseif ($boxedValue.Kind -eq 'DynamicInt32') { $stack[$stack.Count - 1] = [pscustomobject]@{ Kind = 'DynamicBoolean'; Value = "([bool]($($boxedValue.Value)))" } }
+                    else { throw 'Unsupported IL Boolean boxing operand.' }
+                }
                 continue
             }
             0x1f { # ldc.i4.s <int8>
@@ -406,17 +1923,31 @@ function Convert-SimpleManagedEntryPoint {
                 $stack.Add([pscustomobject]@{ Kind = 'Int64'; Value = $value })
                 continue
             }
+            0x22 { # ldc.r4 <single>
+                if (($offset + 4) -gt $il.Length) { throw 'Malformed IL Single operand.' }
+                $value = [BitConverter]::ToSingle($il, $offset)
+                $offset += 4
+                $stack.Add([pscustomobject]@{ Kind = 'Single'; Value = [single]$value })
+                continue
+            }
+            0x23 { # ldc.r8 <double>
+                if (($offset + 8) -gt $il.Length) { throw 'Malformed IL Double operand.' }
+                $value = [BitConverter]::ToDouble($il, $offset)
+                $offset += 8
+                $stack.Add([pscustomobject]@{ Kind = 'Double'; Value = [double]$value })
+                continue
+            }
             0x06 { $stack.Add($locals[0]); continue } # ldloc.0
             0x07 { $stack.Add($locals[1]); continue } # ldloc.1
             0x08 { $stack.Add($locals[2]); continue } # ldloc.2
             0x09 { $stack.Add($locals[3]); continue } # ldloc.3
             0x0a { # stloc.0
                 if ($stack.Count -eq 0) { throw 'Malformed IL: evaluation stack underflow.' }
-                $locals[0] = ConvertTo-DirectLocalValue $stack[$stack.Count - 1] $body.LocalVariables[0].LocalType.FullName; $stack.RemoveAt($stack.Count - 1); continue
+                $locals[0] = Set-DirectLocalValue $stack[$stack.Count - 1] $body.LocalVariables[0].LocalType.FullName 0 $output $runtimeLoopLocals; $stack.RemoveAt($stack.Count - 1); continue
             }
-            0x0b { if ($stack.Count -eq 0) { throw 'Malformed IL: evaluation stack underflow.' }; $locals[1] = ConvertTo-DirectLocalValue $stack[$stack.Count - 1] $body.LocalVariables[1].LocalType.FullName; $stack.RemoveAt($stack.Count - 1); continue }
-            0x0c { if ($stack.Count -eq 0) { throw 'Malformed IL: evaluation stack underflow.' }; $locals[2] = ConvertTo-DirectLocalValue $stack[$stack.Count - 1] $body.LocalVariables[2].LocalType.FullName; $stack.RemoveAt($stack.Count - 1); continue }
-            0x0d { if ($stack.Count -eq 0) { throw 'Malformed IL: evaluation stack underflow.' }; $locals[3] = ConvertTo-DirectLocalValue $stack[$stack.Count - 1] $body.LocalVariables[3].LocalType.FullName; $stack.RemoveAt($stack.Count - 1); continue }
+            0x0b { if ($stack.Count -eq 0) { throw 'Malformed IL: evaluation stack underflow.' }; $locals[1] = Set-DirectLocalValue $stack[$stack.Count - 1] $body.LocalVariables[1].LocalType.FullName 1 $output $runtimeLoopLocals; $stack.RemoveAt($stack.Count - 1); continue }
+            0x0c { if ($stack.Count -eq 0) { throw 'Malformed IL: evaluation stack underflow.' }; $locals[2] = Set-DirectLocalValue $stack[$stack.Count - 1] $body.LocalVariables[2].LocalType.FullName 2 $output $runtimeLoopLocals; $stack.RemoveAt($stack.Count - 1); continue }
+            0x0d { if ($stack.Count -eq 0) { throw 'Malformed IL: evaluation stack underflow.' }; $locals[3] = Set-DirectLocalValue $stack[$stack.Count - 1] $body.LocalVariables[3].LocalType.FullName 3 $output $runtimeLoopLocals; $stack.RemoveAt($stack.Count - 1); continue }
             0x11 { # ldloc.s
                 if ($offset -ge $il.Length) { throw 'Malformed IL local index.' }
                 $index = [int]$il[$offset]; $offset++
@@ -427,7 +1958,7 @@ function Convert-SimpleManagedEntryPoint {
                 if ($offset -ge $il.Length -or $stack.Count -eq 0) { throw 'Malformed IL local store.' }
                 $index = [int]$il[$offset]; $offset++
                 if ($index -ge $locals.Count) { throw 'Malformed IL local index.' }
-                $locals[$index] = ConvertTo-DirectLocalValue $stack[$stack.Count - 1] $body.LocalVariables[$index].LocalType.FullName; $stack.RemoveAt($stack.Count - 1); continue
+                $locals[$index] = Set-DirectLocalValue $stack[$stack.Count - 1] $body.LocalVariables[$index].LocalType.FullName $index $output $runtimeLoopLocals; $stack.RemoveAt($stack.Count - 1); continue
             }
             0x25 { # dup
                 if ($stack.Count -eq 0) { throw 'Malformed IL: evaluation stack underflow.' }
@@ -440,25 +1971,199 @@ function Convert-SimpleManagedEntryPoint {
             0x8e { # ldlen
                 if ($stack.Count -eq 0) { throw 'Malformed IL: evaluation stack underflow.' }
                 $array = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
-                if ($array.Kind -ne 'StringArray') { throw 'Unsupported IL: ldlen currently requires the Main string[] argument.' }
-                $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = '$script:TranslatedArguments.Length' }); continue
+                if ($array.Kind -eq 'StringArray') {
+                    $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = '$script:TranslatedArguments.Length' })
+                } elseif ($array.Kind -eq 'StringArrayLiteral') {
+                    $stack.Add([pscustomobject]@{ Kind = 'Int32'; Value = $array.Value.Length })
+                } elseif ($array.Kind -eq 'DynamicStringArray') {
+                    $arrayExpression = Get-DirectValueExpression $array
+                    $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "(Get-TranslatedStringArrayLength -Array ([string[]]($arrayExpression)))" })
+                } elseif ($array.Kind -eq 'DynamicObjectArray') {
+                    $arrayExpression = Get-DirectValueExpression $array
+                    $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "([object[]]($arrayExpression)).Length" })
+                } elseif ($array.Kind -eq 'DynamicInt32Array') {
+                    $arrayExpression = Get-DirectValueExpression $array
+                    $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "([int[]]($arrayExpression)).Length" })
+                } elseif ($array.Kind -eq 'DynamicInt64Array') {
+                    $arrayExpression = Get-DirectValueExpression $array
+                    $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "([long[]]($arrayExpression)).Length" })
+                } elseif ($array.Kind -eq 'DynamicBooleanArray') {
+                    $arrayExpression = Get-DirectValueExpression $array
+                    $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "([bool[]]($arrayExpression)).Length" })
+                } elseif ($array.Kind -eq 'DynamicByteArray') {
+                    $arrayExpression = Get-DirectValueExpression $array
+                    $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "([byte[]]($arrayExpression)).Length" })
+                } elseif ($array.Kind -eq 'DynamicInt16Array') {
+                    $arrayExpression = Get-DirectValueExpression $array
+                    $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "([int16[]]($arrayExpression)).Length" })
+                } elseif ($array.Kind -eq 'DynamicUInt16Array') {
+                    $arrayExpression = Get-DirectValueExpression $array
+                    $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "([uint16[]]($arrayExpression)).Length" })
+                } elseif ($array.Kind -eq 'DynamicSingleArray') {
+                    $arrayExpression = Get-DirectValueExpression $array
+                    $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "([single[]]($arrayExpression)).Length" })
+                } elseif ($array.Kind -eq 'DynamicDoubleArray') {
+                    $arrayExpression = Get-DirectValueExpression $array
+                    $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "([double[]]($arrayExpression)).Length" })
+                } else { throw 'Unsupported IL: ldlen requires a supported string array.' }
+                continue
             }
             0x8d { # newarr
                 if (($offset + 4) -gt $il.Length -or $stack.Count -eq 0) { throw 'Malformed IL newarr.' }
                 $token = [BitConverter]::ToInt32($il, $offset); $offset += 4
                 $elementType = $entry.Module.ResolveType($token)
                 $length = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
-                if ($elementType.FullName -ne 'System.Char' -or $length.Kind -ne 'Int32' -or $length.Value -lt 0 -or $length.Value -gt 4096) { throw 'Unsupported IL: newarr currently supports only a Char array with a constant length from 0 through 4096.' }
-                $characters = New-Object 'System.Char[]' ([int]$length.Value)
-                $stack.Add([pscustomobject]@{ Kind = 'CharArray'; Value = $characters }); continue
+                if ($elementType.FullName -eq 'System.Char' -and $length.Kind -eq 'Int32' -and $length.Value -ge 0 -and $length.Value -le 4096) {
+                    $characters = New-Object 'System.Char[]' ([int]$length.Value)
+                    $stack.Add([pscustomobject]@{ Kind = 'CharArray'; Value = $characters }); continue
+                }
+                if ($elementType.FullName -eq 'System.Object' -and $length.Kind -in @('Int32','DynamicInt32')) {
+                    $lengthExpression = Get-DirectValueExpression $length
+                    $temporaryName = '$script:TranslatedTemporary{0}' -f $nextTemporary; $nextTemporary++
+                    $output.Add("$temporaryName = [Array]::CreateInstance([object], [int]($lengthExpression))")
+                    $stack.Add([pscustomobject]@{ Kind = 'DynamicObjectArray'; Value = $temporaryName }); continue
+                }
+                if ($elementType.FullName -eq 'System.String' -and $length.Kind -in @('Int32','DynamicInt32')) {
+                    $lengthExpression = Get-DirectValueExpression $length
+                    $temporaryName = '$script:TranslatedTemporary{0}' -f $nextTemporary; $nextTemporary++
+                    $output.Add("$temporaryName = [Array]::CreateInstance([string], [int]($lengthExpression))")
+                    $stack.Add([pscustomobject]@{ Kind = 'DynamicStringArray'; Value = $temporaryName }); continue
+                }
+                if ($elementType.FullName -eq 'System.Int32' -and $length.Kind -in @('Int32','DynamicInt32')) {
+                    $lengthExpression = Get-DirectValueExpression $length
+                    $temporaryName = '$script:TranslatedTemporary{0}' -f $nextTemporary; $nextTemporary++
+                    $output.Add("$temporaryName = [Array]::CreateInstance([int], [int]($lengthExpression))")
+                    $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32Array'; Value = $temporaryName }); continue
+                }
+                if ($elementType.FullName -eq 'System.Int64' -and $length.Kind -in @('Int32','DynamicInt32')) {
+                    $lengthExpression = Get-DirectValueExpression $length
+                    $temporaryName = '$script:TranslatedTemporary{0}' -f $nextTemporary; $nextTemporary++
+                    $output.Add("$temporaryName = [Array]::CreateInstance([long], [int]($lengthExpression))")
+                    $stack.Add([pscustomobject]@{ Kind = 'DynamicInt64Array'; Value = $temporaryName }); continue
+                }
+                if ($elementType.FullName -eq 'System.Boolean' -and $length.Kind -in @('Int32','DynamicInt32')) {
+                    $lengthExpression = Get-DirectValueExpression $length
+                    $temporaryName = '$script:TranslatedTemporary{0}' -f $nextTemporary; $nextTemporary++
+                    $output.Add("$temporaryName = [Array]::CreateInstance([bool], [int]($lengthExpression))")
+                    $stack.Add([pscustomobject]@{ Kind = 'DynamicBooleanArray'; Value = $temporaryName }); continue
+                }
+                if ($elementType.FullName -eq 'System.Byte' -and $length.Kind -in @('Int32','DynamicInt32')) {
+                    $lengthExpression = Get-DirectValueExpression $length
+                    $temporaryName = '$script:TranslatedTemporary{0}' -f $nextTemporary; $nextTemporary++
+                    $output.Add("$temporaryName = [Array]::CreateInstance([byte], [int]($lengthExpression))")
+                    $stack.Add([pscustomobject]@{ Kind = 'DynamicByteArray'; Value = $temporaryName }); continue
+                }
+                if ($elementType.FullName -eq 'System.Int16' -and $length.Kind -in @('Int32','DynamicInt32')) {
+                    $lengthExpression = Get-DirectValueExpression $length
+                    $temporaryName = '$script:TranslatedTemporary{0}' -f $nextTemporary; $nextTemporary++
+                    $output.Add("$temporaryName = [Array]::CreateInstance([int16], [int]($lengthExpression))")
+                    $stack.Add([pscustomobject]@{ Kind = 'DynamicInt16Array'; Value = $temporaryName }); continue
+                }
+                if ($elementType.FullName -eq 'System.UInt16' -and $length.Kind -in @('Int32','DynamicInt32')) {
+                    $lengthExpression = Get-DirectValueExpression $length
+                    $temporaryName = '$script:TranslatedTemporary{0}' -f $nextTemporary; $nextTemporary++
+                    $output.Add("$temporaryName = [Array]::CreateInstance([uint16], [int]($lengthExpression))")
+                    $stack.Add([pscustomobject]@{ Kind = 'DynamicUInt16Array'; Value = $temporaryName }); continue
+                }
+                if ($elementType.FullName -eq 'System.Single' -and $length.Kind -in @('Int32','DynamicInt32')) {
+                    $lengthExpression = Get-DirectValueExpression $length
+                    $temporaryName = '$script:TranslatedTemporary{0}' -f $nextTemporary; $nextTemporary++
+                    $output.Add("$temporaryName = [Array]::CreateInstance([single], [int]($lengthExpression))")
+                    $stack.Add([pscustomobject]@{ Kind = 'DynamicSingleArray'; Value = $temporaryName }); continue
+                }
+                if ($elementType.FullName -eq 'System.Double' -and $length.Kind -in @('Int32','DynamicInt32')) {
+                    $lengthExpression = Get-DirectValueExpression $length
+                    $temporaryName = '$script:TranslatedTemporary{0}' -f $nextTemporary; $nextTemporary++
+                    $output.Add("$temporaryName = [Array]::CreateInstance([double], [int]($lengthExpression))")
+                    $stack.Add([pscustomobject]@{ Kind = 'DynamicDoubleArray'; Value = $temporaryName }); continue
+                }
+                throw 'Unsupported IL: newarr supports bounded constant Char arrays and runtime-length Object, String, Int32, Int64, Int16, UInt16, Single, Double, Boolean, or Byte arrays.'
+            }
+            0x9c { # stelem.i1 (Boolean array element)
+                if ($stack.Count -lt 3) { throw 'Malformed IL: evaluation stack underflow at stelem.i1.' }
+                $value = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                $index = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                $array = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                if ($index.Kind -notin @('Int32','DynamicInt32')) { throw 'Unsupported IL stelem.i1 index type.' }
+                $arrayExpression = Get-DirectValueExpression $array; $indexExpression = Get-DirectValueExpression $index; $valueExpression = Get-DirectValueExpression $value
+                if ($array.Kind -eq 'DynamicBooleanArray' -and $value.Kind -in @('Int32','DynamicInt32','Boolean','DynamicBoolean')) {
+                    if ($value.Kind -in @('Int32','DynamicInt32')) { $valueExpression = "([int]($valueExpression) -ne 0)" }
+                    $output.Add("Set-TranslatedBooleanArrayItem -Array ([bool[]]($arrayExpression)) -Index ([int]($indexExpression)) -Value ([bool]($valueExpression))")
+                } elseif ($array.Kind -eq 'DynamicByteArray' -and $value.Kind -in @('Int32','DynamicInt32')) {
+                    $valueExpression = "(Convert-IlByte -Value ([long]($valueExpression)))"
+                    $output.Add("Set-TranslatedByteArrayItem -Array ([byte[]]($arrayExpression)) -Index ([int]($indexExpression)) -Value ([byte]($valueExpression))")
+                } else { throw 'Unsupported IL stelem.i1 array or value type.' }
+                continue
+            }
+            0x9f { # stelem.i8 (Int64 array element)
+                if ($stack.Count -lt 3) { throw 'Malformed IL: evaluation stack underflow at stelem.i8.' }
+                $value = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                $index = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                $array = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                if ($array.Kind -ne 'DynamicInt64Array' -or $index.Kind -notin @('Int32','DynamicInt32') -or $value.Kind -notin @('Int64','DynamicInt64')) { throw 'Unsupported IL stelem.i8 array or value type.' }
+                $arrayExpression = Get-DirectValueExpression $array; $indexExpression = Get-DirectValueExpression $index; $valueExpression = Get-DirectValueExpression $value
+                $output.Add("Set-TranslatedInt64ArrayItem -Array ([long[]]($arrayExpression)) -Index ([int]($indexExpression)) -Value ([long]($valueExpression))")
+                continue
+            }
+            0x9e { # stelem.i4 (Int32 array element)
+                if ($stack.Count -lt 3) { throw 'Malformed IL: evaluation stack underflow at stelem.i4.' }
+                $value = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                $index = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                $array = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                if ($array.Kind -ne 'DynamicInt32Array' -or $index.Kind -notin @('Int32','DynamicInt32') -or $value.Kind -notin @('Int32','DynamicInt32')) { throw 'Unsupported IL stelem.i4 array or value type.' }
+                $arrayExpression = Get-DirectValueExpression $array; $indexExpression = Get-DirectValueExpression $index; $valueExpression = Get-DirectValueExpression $value
+                $output.Add("Set-TranslatedInt32ArrayItem -Array ([int[]]($arrayExpression)) -Index ([int]($indexExpression)) -Value ([int]($valueExpression))")
+                continue
+            }
+            0xa0 { # stelem.r4 (Single array element)
+                if ($stack.Count -lt 3) { throw 'Malformed IL: evaluation stack underflow at stelem.r4.' }
+                $value = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                $index = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                $array = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                if ($array.Kind -ne 'DynamicSingleArray' -or $index.Kind -notin @('Int32','DynamicInt32') -or $value.Kind -notin @('Single','DynamicSingle')) { throw 'Unsupported IL stelem.r4 array or value type.' }
+                $arrayExpression = Get-DirectValueExpression $array; $indexExpression = Get-DirectValueExpression $index; $valueExpression = Get-DirectValueExpression $value
+                $output.Add("Set-TranslatedSingleArrayItem -Array ([single[]]($arrayExpression)) -Index ([int]($indexExpression)) -Value ([single]($valueExpression))")
+                continue
+            }
+            0xa1 { # stelem.r8 (Double array element)
+                if ($stack.Count -lt 3) { throw 'Malformed IL: evaluation stack underflow at stelem.r8.' }
+                $value = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                $index = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                $array = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                if ($array.Kind -ne 'DynamicDoubleArray' -or $index.Kind -notin @('Int32','DynamicInt32') -or $value.Kind -notin @('Double','DynamicDouble')) { throw 'Unsupported IL stelem.r8 array or value type.' }
+                $arrayExpression = Get-DirectValueExpression $array; $indexExpression = Get-DirectValueExpression $index; $valueExpression = Get-DirectValueExpression $value
+                $output.Add("Set-TranslatedDoubleArrayItem -Array ([double[]]($arrayExpression)) -Index ([int]($indexExpression)) -Value ([double]($valueExpression))")
+                continue
+            }
+            0xa2 { # stelem.ref (Object array element)
+                if ($stack.Count -lt 3) { throw 'Malformed IL: evaluation stack underflow at stelem.ref.' }
+                $value = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                $index = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                $array = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                if ($index.Kind -notin @('Int32','DynamicInt32')) { throw 'Unsupported IL stelem.ref index type.' }
+                $arrayExpression = Get-DirectValueExpression $array; $indexExpression = Get-DirectValueExpression $index; $valueExpression = Get-DirectValueExpression $value
+                if ($array.Kind -eq 'DynamicObjectArray' -and $value.Kind -in @('String','DynamicString','Int32','DynamicInt32','Int64','DynamicInt64','UInt64','DynamicUInt64','Boolean','DynamicBoolean','Single','DynamicSingle','Double','DynamicDouble')) {
+                    $output.Add("Set-TranslatedObjectArrayItem -Array ([object[]]($arrayExpression)) -Index ([int]($indexExpression)) -Value ([object]($valueExpression))")
+                } elseif ($array.Kind -eq 'DynamicStringArray' -and $value.Kind -in @('String','DynamicString')) {
+                    $output.Add("Set-TranslatedStringArrayItem -Array ([string[]]($arrayExpression)) -Index ([int]($indexExpression)) -Value ([string]($valueExpression))")
+                } else { throw 'Unsupported IL stelem.ref array or value type.' }
+                continue
             }
             0x9d { # stelem.i2 (Char array element)
                 if ($stack.Count -lt 3) { throw 'Malformed IL: evaluation stack underflow at stelem.i2.' }
                 $value = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
                 $index = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
                 $array = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
-                if ($array.Kind -ne 'CharArray' -or $index.Kind -ne 'Int32' -or $value.Kind -ne 'Int32' -or $index.Value -lt 0 -or $index.Value -ge $array.Value.Length -or $value.Value -lt 0 -or $value.Value -gt 65535) { throw 'Unsupported IL: stelem.i2 requires an in-range constant Char array index and value.' }
-                $array.Value[[int]$index.Value] = [char][int]$value.Value
+                if ($array.Kind -eq 'CharArray' -and $index.Kind -eq 'Int32' -and $value.Kind -eq 'Int32') {
+                    if ($index.Value -lt 0 -or $index.Value -ge $array.Value.Length -or $value.Value -lt 0 -or $value.Value -gt 65535) { throw 'Unsupported IL: stelem.i2 requires an in-range constant Char array index and value.' }
+                    $array.Value[[int]$index.Value] = [char][int]$value.Value
+                } elseif ($array.Kind -eq 'DynamicInt16Array' -and $index.Kind -in @('Int32','DynamicInt32') -and $value.Kind -in @('Int32','DynamicInt32')) {
+                    $arrayExpression = Get-DirectValueExpression $array; $indexExpression = Get-DirectValueExpression $index; $valueExpression = Get-DirectValueExpression $value
+                    $output.Add("Set-TranslatedInt16ArrayItem -Array ([int16[]]($arrayExpression)) -Index ([int]($indexExpression)) -Value ([int16](Convert-IlInt16 -Value ([long]($valueExpression))))")
+                } elseif ($array.Kind -eq 'DynamicUInt16Array' -and $index.Kind -in @('Int32','DynamicInt32') -and $value.Kind -in @('Int32','DynamicInt32')) {
+                    $arrayExpression = Get-DirectValueExpression $array; $indexExpression = Get-DirectValueExpression $index; $valueExpression = Get-DirectValueExpression $value
+                    $output.Add("Set-TranslatedUInt16ArrayItem -Array ([uint16[]]($arrayExpression)) -Index ([int]($indexExpression)) -Value ([uint16](Convert-IlUInt16 -Value ([long]($valueExpression))))")
+                } else { throw 'Unsupported IL stelem.i2 array or value type.' }
                 continue
             }
             0x9a { # ldelem.ref
@@ -470,18 +2175,119 @@ function Convert-SimpleManagedEntryPoint {
                 else { $indexCode = "[int]($($index.Value))" }
                 if ($array.Kind -eq 'StringArray') {
                     $stack.Add([pscustomobject]@{ Kind = 'DynamicString'; Value = "(Get-TranslatedArgument -Index ($indexCode))" })
+                } elseif ($array.Kind -eq 'DynamicObjectArray') {
+                    $arrayExpression = Get-DirectValueExpression $array
+                    $stack.Add([pscustomobject]@{ Kind = 'DynamicObject'; Value = "(Get-TranslatedObjectArrayItem -Array ([object[]]($arrayExpression)) -Index ($indexCode))" })
+                } elseif ($array.Kind -eq 'DynamicStringArray') {
+                    $arrayExpression = Get-DirectValueExpression $array
+                    $stack.Add([pscustomobject]@{ Kind = 'DynamicString'; Value = "(Get-TranslatedStringArrayItem -Array ([string[]]($arrayExpression)) -Index ($indexCode))" })
                 } elseif ($array.Kind -eq 'StringArrayLiteral' -and $index.Kind -eq 'Int32') {
                     if ($index.Value -lt 0 -or $index.Value -ge $array.Value.Length) { throw 'Unsupported IL: constant string array index is out of range.' }
                     $stack.Add([pscustomobject]@{ Kind = 'String'; Value = [string]$array.Value[[int]$index.Value] })
-                } elseif ($array.Kind -eq 'DynamicStringArray') {
-                    $stack.Add([pscustomobject]@{ Kind = 'DynamicString'; Value = "([string]($($array.Value))[[int]($indexCode)])" })
+                } elseif ($array.Kind -in @('StringArrayLiteral','DynamicStringArray')) {
+                    $arrayExpression = if ($array.Kind -eq 'StringArrayLiteral') { Get-DirectStringArrayExpression $array } else { Get-DirectValueExpression $array }
+                    $stack.Add([pscustomobject]@{ Kind = 'DynamicString'; Value = "(Get-TranslatedStringArrayItem -Array ([string[]]($arrayExpression)) -Index ($indexCode))" })
                 } else { throw 'Unsupported IL: ldelem.ref requires a supported string array.' }
+                continue
+            }
+            0x94 { # ldelem.i4 (Int32 array element)
+                if ($stack.Count -lt 2) { throw 'Malformed IL: evaluation stack underflow at ldelem.i4.' }
+                $index = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                $array = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                if ($array.Kind -ne 'DynamicInt32Array' -or $index.Kind -notin @('Int32','DynamicInt32')) { throw 'Unsupported IL ldelem.i4 array or index type.' }
+                $arrayExpression = Get-DirectValueExpression $array; $indexExpression = Get-DirectValueExpression $index
+                $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "(Get-TranslatedInt32ArrayItem -Array ([int[]]($arrayExpression)) -Index ([int]($indexExpression)))" })
+                continue
+            }
+            0x90 { # ldelem.i1 (Boolean array element)
+                if ($stack.Count -lt 2) { throw 'Malformed IL: evaluation stack underflow at ldelem.i1.' }
+                $index = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                $array = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                if ($index.Kind -notin @('Int32','DynamicInt32')) { throw 'Unsupported IL ldelem.i1 index type.' }
+                $arrayExpression = Get-DirectValueExpression $array; $indexExpression = Get-DirectValueExpression $index
+                if ($array.Kind -eq 'DynamicBooleanArray') { $stack.Add([pscustomobject]@{ Kind = 'DynamicBoolean'; Value = "(Get-TranslatedBooleanArrayItem -Array ([bool[]]($arrayExpression)) -Index ([int]($indexExpression)))" }) }
+                elseif ($array.Kind -eq 'DynamicByteArray') { $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "(Get-TranslatedByteArrayItem -Array ([byte[]]($arrayExpression)) -Index ([int]($indexExpression)))" }) }
+                else { throw 'Unsupported IL ldelem.i1 array type.' }
+                continue
+            }
+            0x91 { # ldelem.u1 (Boolean array element)
+                if ($stack.Count -lt 2) { throw 'Malformed IL: evaluation stack underflow at ldelem.u1.' }
+                $index = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                $array = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                if ($index.Kind -notin @('Int32','DynamicInt32')) { throw 'Unsupported IL ldelem.u1 index type.' }
+                $arrayExpression = Get-DirectValueExpression $array; $indexExpression = Get-DirectValueExpression $index
+                if ($array.Kind -eq 'DynamicBooleanArray') { $stack.Add([pscustomobject]@{ Kind = 'DynamicBoolean'; Value = "(Get-TranslatedBooleanArrayItem -Array ([bool[]]($arrayExpression)) -Index ([int]($indexExpression)))" }) }
+                elseif ($array.Kind -eq 'DynamicByteArray') { $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "(Get-TranslatedByteArrayItem -Array ([byte[]]($arrayExpression)) -Index ([int]($indexExpression)))" }) }
+                else { throw 'Unsupported IL ldelem.u1 array type.' }
+                continue
+            }
+            0x96 { # ldelem.i8 (Int64 array element)
+                if ($stack.Count -lt 2) { throw 'Malformed IL: evaluation stack underflow at ldelem.i8.' }
+                $index = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                $array = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                if ($array.Kind -ne 'DynamicInt64Array' -or $index.Kind -notin @('Int32','DynamicInt32')) { throw 'Unsupported IL ldelem.i8 array or index type.' }
+                $arrayExpression = Get-DirectValueExpression $array; $indexExpression = Get-DirectValueExpression $index
+                $stack.Add([pscustomobject]@{ Kind = 'DynamicInt64'; Value = "(Get-TranslatedInt64ArrayItem -Array ([long[]]($arrayExpression)) -Index ([int]($indexExpression)))" })
+                continue
+            }
+            0x98 { # ldelem.r4 (Single array element)
+                if ($stack.Count -lt 2) { throw 'Malformed IL: evaluation stack underflow at ldelem.r4.' }
+                $index = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                $array = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                if ($array.Kind -ne 'DynamicSingleArray' -or $index.Kind -notin @('Int32','DynamicInt32')) { throw 'Unsupported IL ldelem.r4 array or index type.' }
+                $arrayExpression = Get-DirectValueExpression $array; $indexExpression = Get-DirectValueExpression $index
+                $stack.Add([pscustomobject]@{ Kind = 'DynamicSingle'; Value = "(Get-TranslatedSingleArrayItem -Array ([single[]]($arrayExpression)) -Index ([int]($indexExpression)))" })
+                continue
+            }
+            0x99 { # ldelem.r8 (Double array element)
+                if ($stack.Count -lt 2) { throw 'Malformed IL: evaluation stack underflow at ldelem.r8.' }
+                $index = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                $array = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                if ($array.Kind -ne 'DynamicDoubleArray' -or $index.Kind -notin @('Int32','DynamicInt32')) { throw 'Unsupported IL ldelem.r8 array or index type.' }
+                $arrayExpression = Get-DirectValueExpression $array; $indexExpression = Get-DirectValueExpression $index
+                $stack.Add([pscustomobject]@{ Kind = 'DynamicDouble'; Value = "(Get-TranslatedDoubleArrayItem -Array ([double[]]($arrayExpression)) -Index ([int]($indexExpression)))" })
+                continue
+            }
+            0x93 { # ldelem.u2 (Char[] element)
+                if ($stack.Count -lt 2) { throw 'Malformed IL: evaluation stack underflow at ldelem.u2.' }
+                $index = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                $array = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                if ($index.Kind -notin @('Int32','DynamicInt32')) { throw 'Unsupported IL: ldelem.u2 requires an Int32 index.' }
+                $indexCode = Get-DirectValueExpression $index
+                if ($array.Kind -eq 'CharArray' -and $index.Kind -eq 'Int32') {
+                    if ($index.Value -lt 0 -or $index.Value -ge $array.Value.Length) { throw 'Unsupported IL: constant Char array index is out of range.' }
+                    $stack.Add([pscustomobject]@{ Kind = 'Int32'; Value = [int][char]$array.Value[[int]$index.Value] })
+                } elseif ($array.Kind -in @('CharArray','DynamicCharArray')) {
+                    $arrayExpression = if ($array.Kind -eq 'CharArray') { '[char[]]@({0})' -f (($array.Value | ForEach-Object { '[char]{0}' -f [int][char]$_ }) -join ', ') } else { Get-DirectValueExpression $array }
+                    if ($array.Kind -eq 'CharArray' -and $array.Value.Length -eq 0) { $arrayExpression = '[char[]]@()' }
+                    $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "(Get-TranslatedCharArrayItem -Array ([char[]]($arrayExpression)) -Index ([int]($indexCode)))" })
+                } elseif ($array.Kind -eq 'DynamicUInt16Array') {
+                    $arrayExpression = Get-DirectValueExpression $array
+                    $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "(Get-TranslatedUInt16ArrayItem -Array ([uint16[]]($arrayExpression)) -Index ([int]($indexCode)))" })
+                } else { throw 'Unsupported IL: ldelem.u2 requires a supported Char array.' }
+                continue
+            }
+            0x92 { # ldelem.i2 (Int16 array element)
+                if ($stack.Count -lt 2) { throw 'Malformed IL: evaluation stack underflow at ldelem.i2.' }
+                $index = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                $array = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                if ($array.Kind -ne 'DynamicInt16Array' -or $index.Kind -notin @('Int32','DynamicInt32')) { throw 'Unsupported IL ldelem.i2 array or index type.' }
+                $arrayExpression = Get-DirectValueExpression $array; $indexExpression = Get-DirectValueExpression $index
+                $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "(Get-TranslatedInt16ArrayItem -Array ([int16[]]($arrayExpression)) -Index ([int]($indexExpression)))" })
                 continue
             }
             0x69 { # conv.i4
                 if ($stack.Count -eq 0) { throw 'Malformed IL: evaluation stack underflow.' }
                 $value = $stack[$stack.Count - 1]
                 if ($value.Kind -notin @('Int32','DynamicInt32')) { throw 'Unsupported IL: conv.i4 input type is unsupported.' }
+                continue
+            }
+            0x68 { # conv.i2
+                if ($stack.Count -eq 0) { throw 'Malformed IL: evaluation stack underflow at conv.i2.' }
+                $value = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                if ($value.Kind -eq 'Int32') { $stack.Add([pscustomobject]@{ Kind = 'Int32'; Value = [BitConverter]::ToInt16([BitConverter]::GetBytes([int]$value.Value), 0) }) }
+                elseif ($value.Kind -eq 'DynamicInt32') { $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "(Convert-IlInt16 -Value ([long]($($value.Value))))" }) }
+                else { throw 'Unsupported IL conv.i2 input type.' }
                 continue
             }
             0x6a { # conv.i8
@@ -503,10 +2309,35 @@ function Convert-SimpleManagedEntryPoint {
                 else { throw 'Unsupported IL: conv.u8 input type is unsupported.' }
                 continue
             }
+            0x6b { # conv.r4
+                if ($stack.Count -eq 0) { throw 'Malformed IL: evaluation stack underflow at conv.r4.' }
+                $value = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                if ($value.Kind -in @('Int32','Int64','UInt64','Single','Double')) { $stack.Add([pscustomobject]@{ Kind = 'Single'; Value = [single]$value.Value }) }
+                elseif ($value.Kind -like 'Dynamic*') { $stack.Add([pscustomobject]@{ Kind = 'DynamicSingle'; Value = "[single]($(Get-DirectValueExpression $value))" }) }
+                else { throw ('Unsupported IL conv.r4 input kind: {0}.' -f $value.Kind) }
+                continue
+            }
+            0x6c { # conv.r8
+                if ($stack.Count -eq 0) { throw 'Malformed IL: evaluation stack underflow at conv.r8.' }
+                $value = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                if ($value.Kind -in @('Int32','Int64','UInt64','Single','Double')) { $stack.Add([pscustomobject]@{ Kind = 'Double'; Value = [double]$value.Value }) }
+                elseif ($value.Kind -like 'Dynamic*') { $stack.Add([pscustomobject]@{ Kind = 'DynamicDouble'; Value = "[double]($(Get-DirectValueExpression $value))" }) }
+                else { throw ('Unsupported IL conv.r8 input kind: {0}.' -f $value.Kind) }
+                continue
+            }
+            0x76 { # conv.r.un
+                if ($stack.Count -eq 0) { throw 'Malformed IL: evaluation stack underflow at conv.r.un.' }
+                $value = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                if ($value.Kind -in @('Int32','Int64','UInt64','Single','Double')) { $stack.Add([pscustomobject]@{ Kind = 'Double'; Value = [double]$value.Value }) }
+                elseif ($value.Kind -like 'Dynamic*') { $stack.Add([pscustomobject]@{ Kind = 'DynamicDouble'; Value = "[double]($(Get-DirectValueExpression $value))" }) }
+                else { throw ('Unsupported IL conv.r.un input kind: {0}.' -f $value.Kind) }
+                continue
+            }
             0x58 { # add
                 if ($stack.Count -lt 2) { throw 'Malformed IL: evaluation stack underflow.' }
                 $right = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
                 $left = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                if ($left.Kind -in @('Single','Double','DynamicSingle','DynamicDouble') -or $right.Kind -in @('Single','Double','DynamicSingle','DynamicDouble')) { $stack.Add((Invoke-DirectFloatingBinary -Left $left -Right $right -Operator '+')); continue }
                 if ($left.Kind -in @('Int64','DynamicInt64') -or $right.Kind -in @('Int64','DynamicInt64')) {
                     if ($left.Kind -notin @('Int32','DynamicInt32','Int64','DynamicInt64') -or $right.Kind -notin @('Int32','DynamicInt32','Int64','DynamicInt64')) { throw 'Unsupported IL: Int64 add operands are unsupported.' }
                     $leftCode = if ($left.Kind -like 'Dynamic*') { $left.Value } else { [string][long]$left.Value }
@@ -528,6 +2359,7 @@ function Convert-SimpleManagedEntryPoint {
                 if ($stack.Count -lt 2) { throw 'Malformed IL: evaluation stack underflow.' }
                 $right = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
                 $left = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                if ($left.Kind -in @('Single','Double','DynamicSingle','DynamicDouble') -or $right.Kind -in @('Single','Double','DynamicSingle','DynamicDouble')) { $stack.Add((Invoke-DirectFloatingBinary -Left $left -Right $right -Operator '-')); continue }
                 if ($left.Kind -in @('Int64','DynamicInt64') -or $right.Kind -in @('Int64','DynamicInt64')) {
                     if ($left.Kind -notin @('Int32','DynamicInt32','Int64','DynamicInt64') -or $right.Kind -notin @('Int32','DynamicInt32','Int64','DynamicInt64')) { throw 'Unsupported IL: Int64 sub operands are unsupported.' }
                     $leftCode = if ($left.Kind -like 'Dynamic*') { $left.Value } else { [string][long]$left.Value }
@@ -548,6 +2380,7 @@ function Convert-SimpleManagedEntryPoint {
                 if ($stack.Count -lt 2) { throw 'Malformed IL: evaluation stack underflow.' }
                 $right = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
                 $left = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                if ($left.Kind -in @('Single','Double','DynamicSingle','DynamicDouble') -or $right.Kind -in @('Single','Double','DynamicSingle','DynamicDouble')) { $stack.Add((Invoke-DirectFloatingBinary -Left $left -Right $right -Operator '*')); continue }
                 if ($left.Kind -in @('Int64','DynamicInt64') -or $right.Kind -in @('Int64','DynamicInt64')) {
                     if ($left.Kind -notin @('Int32','DynamicInt32','Int64','DynamicInt64') -or $right.Kind -notin @('Int32','DynamicInt32','Int64','DynamicInt64')) { throw 'Unsupported IL: Int64 mul operands are unsupported.' }
                     $leftCode = if ($left.Kind -like 'Dynamic*') { $left.Value } else { [string][long]$left.Value }
@@ -568,6 +2401,7 @@ function Convert-SimpleManagedEntryPoint {
                 if ($stack.Count -lt 2) { throw 'Malformed IL: evaluation stack underflow.' }
                 $right = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
                 $left = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                if ($left.Kind -in @('Single','Double','DynamicSingle','DynamicDouble') -or $right.Kind -in @('Single','Double','DynamicSingle','DynamicDouble')) { $stack.Add((Invoke-DirectFloatingBinary -Left $left -Right $right -Operator '/')); continue }
                 if ($left.Kind -in @('Int64','DynamicInt64') -or $right.Kind -in @('Int64','DynamicInt64')) {
                     if ($left.Kind -notin @('Int32','DynamicInt32','Int64','DynamicInt64') -or $right.Kind -notin @('Int32','DynamicInt32','Int64','DynamicInt64')) { throw 'Unsupported IL: Int64 division operands are unsupported.' }
                     if ($left.Kind -like 'Dynamic*' -or $right.Kind -like 'Dynamic*') {
@@ -596,6 +2430,7 @@ function Convert-SimpleManagedEntryPoint {
                 if ($stack.Count -lt 2) { throw 'Malformed IL: evaluation stack underflow.' }
                 $right = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
                 $left = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                if ($left.Kind -in @('Single','Double','DynamicSingle','DynamicDouble') -or $right.Kind -in @('Single','Double','DynamicSingle','DynamicDouble')) { $stack.Add((Invoke-DirectFloatingBinary -Left $left -Right $right -Operator '%')); continue }
                 if ($left.Kind -in @('Int64','DynamicInt64') -or $right.Kind -in @('Int64','DynamicInt64')) {
                     if ($left.Kind -notin @('Int32','DynamicInt32','Int64','DynamicInt64') -or $right.Kind -notin @('Int32','DynamicInt32','Int64','DynamicInt64')) { throw 'Unsupported IL: Int64 remainder operands are unsupported.' }
                     if ($left.Kind -like 'Dynamic*' -or $right.Kind -like 'Dynamic*') {
@@ -743,6 +2578,10 @@ function Convert-SimpleManagedEntryPoint {
             0x65 { # neg
                 if ($stack.Count -eq 0) { throw 'Malformed IL: evaluation stack underflow.' }
                 $value = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                if ($value.Kind -eq 'DynamicSingle') { $stack.Add([pscustomobject]@{ Kind = 'DynamicSingle'; Value = "[single](-[single]($($value.Value)))" }); continue }
+                if ($value.Kind -eq 'DynamicDouble') { $stack.Add([pscustomobject]@{ Kind = 'DynamicDouble'; Value = "[double](-[double]($($value.Value)))" }); continue }
+                if ($value.Kind -eq 'Single') { $stack.Add([pscustomobject]@{ Kind = 'Single'; Value = [single](-[single]$value.Value) }); continue }
+                if ($value.Kind -eq 'Double') { $stack.Add([pscustomobject]@{ Kind = 'Double'; Value = [double](-[double]$value.Value) }); continue }
                 if ($value.Kind -eq 'DynamicInt64') {
                     $stack.Add([pscustomobject]@{ Kind = 'DynamicInt64'; Value = "(Convert-IlInt64 (-[System.Numerics.BigInteger]($($value.Value))))" }); continue
                 }
@@ -776,17 +2615,29 @@ function Convert-SimpleManagedEntryPoint {
                 $right = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
                 $left = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
                 if ($left.Kind -like 'Dynamic*' -or $right.Kind -like 'Dynamic*') {
-                    if ($left.Kind -notin @('Int32','DynamicInt32','Int64','DynamicInt64','String','DynamicString') -or $right.Kind -notin @('Int32','DynamicInt32','Int64','DynamicInt64','String','DynamicString')) { throw 'Unsupported IL: runtime-dependent comparison types are not supported.' }
+                    if ($left.Kind -notin @('Int32','DynamicInt32','Int64','DynamicInt64','Single','DynamicSingle','Double','DynamicDouble','Boolean','DynamicBoolean','String','DynamicString') -or $right.Kind -notin @('Int32','DynamicInt32','Int64','DynamicInt64','Single','DynamicSingle','Double','DynamicDouble','Boolean','DynamicBoolean','String','DynamicString')) { throw 'Unsupported IL: runtime-dependent comparison types are not supported.' }
                     if ($left.Kind -like '*String' -and $right.Kind -like '*String') {
                         $leftCode = if ($left.Kind -eq 'DynamicString') { $left.Value } else { "[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$left.Value)))'))" }
                         $rightCode = if ($right.Kind -eq 'DynamicString') { $right.Value } else { "[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$right.Value)))'))" }
                         $compareCode = "([string]::Equals([string]($leftCode), [string]($rightCode), [StringComparison]::Ordinal))"
                     } else {
-                        $isInt64 = $left.Kind -in @('Int64','DynamicInt64') -or $right.Kind -in @('Int64','DynamicInt64')
+                            $isInt64 = $left.Kind -in @('Int64','DynamicInt64') -or $right.Kind -in @('Int64','DynamicInt64')
+                            $isDouble = $left.Kind -in @('Double','DynamicDouble') -or $right.Kind -in @('Double','DynamicDouble')
+                            $isSingle = $left.Kind -in @('Single','DynamicSingle') -or $right.Kind -in @('Single','DynamicSingle')
                         $leftCode = if ($left.Kind -like 'Dynamic*') { $left.Value } else { [string]$left.Value }
                         $rightCode = if ($right.Kind -like 'Dynamic*') { $right.Value } else { [string]$right.Value }
-                        $numberType = if ($isInt64) { 'long' } else { 'int' }
-                        $compareCode = "(([$numberType]($leftCode)) -eq ([$numberType]($rightCode)))"
+                        $leftIsBoolean = $left.Kind -in @('Boolean','DynamicBoolean')
+                        $rightIsBoolean = $right.Kind -in @('Boolean','DynamicBoolean')
+                        if ($leftIsBoolean -or $rightIsBoolean) {
+                            if ($left.Kind -eq 'Boolean') { $leftCode = if ($left.Value) { '$true' } else { '$false' } }
+                            if ($right.Kind -eq 'Boolean') { $rightCode = if ($right.Value) { '$true' } else { '$false' } }
+                            if ($leftIsBoolean) { $leftCode = "([int]([bool]($leftCode)))" }
+                            if ($rightIsBoolean) { $rightCode = "([int]([bool]($rightCode)))" }
+                            $compareCode = "(([int]($leftCode)) -eq ([int]($rightCode)))"
+                        } else {
+                            $numberType = if ($isDouble) { 'double' } elseif ($isSingle) { 'single' } elseif ($isInt64) { 'long' } else { 'int' }
+                            $compareCode = "(([$numberType]($leftCode)) -eq ([$numberType]($rightCode)))"
+                        }
                     }
                     $stack.Add([pscustomobject]@{ Kind = 'DynamicBoolean'; Value = $compareCode }); continue
                 }
@@ -798,12 +2649,13 @@ function Convert-SimpleManagedEntryPoint {
                 $right = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
                 $left = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
                 if ($left.Kind -like 'Dynamic*' -or $right.Kind -like 'Dynamic*') {
-                    if ($left.Kind -notin @('Int32','DynamicInt32','Int64','DynamicInt64') -or $right.Kind -notin @('Int32','DynamicInt32','Int64','DynamicInt64')) { throw 'Unsupported IL: cgt requires integer values.' }
+                    if ($left.Kind -notin @('Int32','DynamicInt32','Int64','DynamicInt64','Single','DynamicSingle','Double','DynamicDouble') -or $right.Kind -notin @('Int32','DynamicInt32','Int64','DynamicInt64','Single','DynamicSingle','Double','DynamicDouble')) { throw 'Unsupported IL: cgt requires numeric values.' }
                     $leftCode = if ($left.Kind -like 'Dynamic*') { $left.Value } else { [string]$left.Value }
                     $rightCode = if ($right.Kind -like 'Dynamic*') { $right.Value } else { [string]$right.Value }
-                    $numberType = if ($left.Kind -in @('Int64','DynamicInt64') -or $right.Kind -in @('Int64','DynamicInt64')) { 'long' } else { 'int' }
+                    $numberType = if ($left.Kind -in @('Double','DynamicDouble') -or $right.Kind -in @('Double','DynamicDouble')) { 'double' } elseif ($left.Kind -in @('Single','DynamicSingle') -or $right.Kind -in @('Single','DynamicSingle')) { 'single' } elseif ($left.Kind -in @('Int64','DynamicInt64') -or $right.Kind -in @('Int64','DynamicInt64')) { 'long' } else { 'int' }
                     $stack.Add([pscustomobject]@{ Kind = 'DynamicBoolean'; Value = "(([$numberType]($leftCode)) -gt ([$numberType]($rightCode)))" }); continue
                 }
+                if ($left.Kind -in @('Double','DynamicDouble','Single','DynamicSingle') -and $right.Kind -in @('Double','DynamicDouble','Single','DynamicSingle')) { $stack.Add([pscustomobject]@{ Kind = 'Boolean'; Value = ([double]$left.Value -gt [double]$right.Value) }); continue }
                 if ($left.Kind -in @('Int64','DynamicInt64') -and $right.Kind -in @('Int64','DynamicInt64')) { $stack.Add([pscustomobject]@{ Kind = 'Boolean'; Value = ([long]$left.Value -gt [long]$right.Value) }); continue }
                 if ($left.Kind -ne 'Int32' -or $right.Kind -ne 'Int32') { throw 'Unsupported IL: cgt currently requires integer values.' }
                 $stack.Add([pscustomobject]@{ Kind = 'Boolean'; Value = ($left.Value -gt $right.Value) }); continue
@@ -813,12 +2665,13 @@ function Convert-SimpleManagedEntryPoint {
                 $right = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
                 $left = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
                 if ($left.Kind -like 'Dynamic*' -or $right.Kind -like 'Dynamic*') {
-                    if ($left.Kind -notin @('Int32','DynamicInt32','Int64','DynamicInt64') -or $right.Kind -notin @('Int32','DynamicInt32','Int64','DynamicInt64')) { throw 'Unsupported IL: clt requires integer values.' }
+                    if ($left.Kind -notin @('Int32','DynamicInt32','Int64','DynamicInt64','Single','DynamicSingle','Double','DynamicDouble') -or $right.Kind -notin @('Int32','DynamicInt32','Int64','DynamicInt64','Single','DynamicSingle','Double','DynamicDouble')) { throw 'Unsupported IL: clt requires numeric values.' }
                     $leftCode = if ($left.Kind -like 'Dynamic*') { $left.Value } else { [string]$left.Value }
                     $rightCode = if ($right.Kind -like 'Dynamic*') { $right.Value } else { [string]$right.Value }
-                    $numberType = if ($left.Kind -in @('Int64','DynamicInt64') -or $right.Kind -in @('Int64','DynamicInt64')) { 'long' } else { 'int' }
+                    $numberType = if ($left.Kind -in @('Double','DynamicDouble') -or $right.Kind -in @('Double','DynamicDouble')) { 'double' } elseif ($left.Kind -in @('Single','DynamicSingle') -or $right.Kind -in @('Single','DynamicSingle')) { 'single' } elseif ($left.Kind -in @('Int64','DynamicInt64') -or $right.Kind -in @('Int64','DynamicInt64')) { 'long' } else { 'int' }
                     $stack.Add([pscustomobject]@{ Kind = 'DynamicBoolean'; Value = "(([$numberType]($leftCode)) -lt ([$numberType]($rightCode)))" }); continue
                 }
+                if ($left.Kind -in @('Double','DynamicDouble','Single','DynamicSingle') -and $right.Kind -in @('Double','DynamicDouble','Single','DynamicSingle')) { $stack.Add([pscustomobject]@{ Kind = 'Boolean'; Value = ([double]$left.Value -lt [double]$right.Value) }); continue }
                 if ($left.Kind -in @('Int64','DynamicInt64') -and $right.Kind -in @('Int64','DynamicInt64')) { $stack.Add([pscustomobject]@{ Kind = 'Boolean'; Value = ([long]$left.Value -lt [long]$right.Value) }); continue }
                 if ($left.Kind -ne 'Int32' -or $right.Kind -ne 'Int32') { throw 'Unsupported IL: clt currently requires integer values.' }
                 $stack.Add([pscustomobject]@{ Kind = 'Boolean'; Value = ($left.Value -lt $right.Value) }); continue
@@ -836,38 +2689,115 @@ function Convert-SimpleManagedEntryPoint {
                     $stack.Add([pscustomobject]@{ Kind = 'DynamicString'; Value = $temporaryName })
                     continue
                 }
-                if ($target.DeclaringType.FullName -eq 'System.String' -and $target.Name -eq 'Concat' -and $parameters.Count -eq 2 -and $parameters[0].ParameterType.FullName -eq 'System.String' -and $parameters[1].ParameterType.FullName -eq 'System.String') {
-                    if ($stack.Count -lt 2) { throw 'Malformed IL: evaluation stack underflow.' }
-                    $right = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
-                    $left = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
-                    if ($left.Kind -notin @('String','DynamicString') -or $right.Kind -notin @('String','DynamicString')) { throw 'Unsupported IL: String.Concat requires supported string values.' }
-                    if ($left.Kind -eq 'String' -and $right.Kind -eq 'String') {
-                        $stack.Add([pscustomobject]@{ Kind = 'String'; Value = ([string]$left.Value + [string]$right.Value) })
+                if ($target.DeclaringType.FullName -eq 'System.String' -and $target.Name -eq 'Join' -and $parameters.Count -eq 2 -and $parameters[0].ParameterType.FullName -eq 'System.String' -and $parameters[1].ParameterType.FullName -eq 'System.String[]' -and $target.ReturnType.FullName -eq 'System.String') {
+                    if ($stack.Count -lt 2) { throw 'Malformed IL: evaluation stack underflow at String.Join.' }
+                    $array = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                    $separator = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                    if ($separator.Kind -notin @('String','DynamicString') -or $array.Kind -notin @('StringArray','StringArrayLiteral','DynamicStringArray')) { throw 'Unsupported IL: String.Join requires a supported separator and string array.' }
+                    if ($separator.Kind -eq 'String' -and $array.Kind -eq 'StringArrayLiteral') {
+                        $joinedString = [string]::Join([string]$separator.Value, [string[]]$array.Value)
+                        $stack.Add([pscustomobject]@{ Kind = 'String'; Value = $joinedString })
                     } else {
-                        if ($left.Kind -eq 'String') {
-                            $leftBase64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$left.Value))
-                            $leftCode = "[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$leftBase64'))"
-                        } else { $leftCode = $left.Value }
-                        if ($right.Kind -eq 'String') {
-                            $rightBase64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$right.Value))
-                            $rightCode = "[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$rightBase64'))"
-                        } else { $rightCode = $right.Value }
-                        $concatCode = "(([string]($leftCode)) + ([string]($rightCode)))"
-                        $stack.Add([pscustomobject]@{ Kind = 'DynamicString'; Value = $concatCode })
+                        $separatorExpression = Get-DirectValueExpression $separator
+                        $arrayExpression = if ($array.Kind -eq 'StringArray') { '$script:TranslatedArguments' } elseif ($array.Kind -eq 'StringArrayLiteral') { Get-DirectStringArrayExpression $array } else { Get-DirectValueExpression $array }
+                        $stack.Add([pscustomobject]@{ Kind = 'DynamicString'; Value = "[string]::Join([string]($separatorExpression), [string[]]($arrayExpression))" })
                     }
                     continue
                 }
-                if ($target.DeclaringType.FullName -eq 'System.String' -and $target.Name -eq 'Equals' -and $parameters.Count -eq 2 -and $parameters[0].ParameterType.FullName -eq 'System.String' -and $parameters[1].ParameterType.FullName -eq 'System.String' -and $target.ReturnType.FullName -eq 'System.Boolean') {
-                    if ($stack.Count -lt 2) { throw 'Malformed IL: evaluation stack underflow at String.Equals.' }
+                if ($target.DeclaringType.FullName -eq 'System.String' -and $target.Name -eq 'Concat' -and $parameters.Count -eq 1 -and $parameters[0].ParameterType.FullName -eq 'System.String[]' -and $target.ReturnType.FullName -eq 'System.String') {
+                    if ($stack.Count -lt 1) { throw 'Malformed IL: evaluation stack underflow at String.Concat(string[]).' }
+                    $array = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                    if ($array.Kind -notin @('StringArray','StringArrayLiteral','DynamicStringArray')) { throw 'Unsupported IL: String.Concat(string[]) requires a supported string array.' }
+                    if ($array.Kind -eq 'StringArrayLiteral') {
+                        $stack.Add([pscustomobject]@{ Kind = 'String'; Value = [string]::Concat([string[]]$array.Value) })
+                    } else {
+                        $arrayExpression = if ($array.Kind -eq 'StringArray') { '$script:TranslatedArguments' } else { Get-DirectValueExpression $array }
+                        $stack.Add([pscustomobject]@{ Kind = 'DynamicString'; Value = "[string]::Concat([string[]]($arrayExpression))" })
+                    }
+                    continue
+                }
+                if ($target.DeclaringType.FullName -eq 'System.String' -and $target.Name -eq 'Concat' -and $parameters.Count -ge 2 -and $parameters.Count -le 4 -and @($parameters | Where-Object { $_.ParameterType.FullName -ne 'System.String' }).Count -eq 0 -and $target.ReturnType.FullName -eq 'System.String') {
+                    if ($stack.Count -lt $parameters.Count) { throw 'Malformed IL: evaluation stack underflow at String.Concat.' }
+                    $concatArguments = New-Object object[] $parameters.Count
+                    for ($argumentIndex = $parameters.Count - 1; $argumentIndex -ge 0; $argumentIndex--) {
+                        $concatArguments[$argumentIndex] = $stack[$stack.Count - 1]
+                        $stack.RemoveAt($stack.Count - 1)
+                    }
+                    foreach ($concatArgument in $concatArguments) { if ($concatArgument.Kind -notin @('String','DynamicString')) { throw 'Unsupported IL: String.Concat requires supported string values.' } }
+                    if (@($concatArguments | Where-Object { $_.Kind -eq 'DynamicString' }).Count -eq 0) {
+                        $concatResult = [string]::Concat([string[]]@($concatArguments | ForEach-Object { [string]$_.Value }))
+                        $stack.Add([pscustomobject]@{ Kind = 'String'; Value = $concatResult })
+                    } else {
+                        $concatExpressions = New-Object 'System.Collections.Generic.List[string]'
+                        foreach ($concatArgument in $concatArguments) { $concatExpressions.Add("([string]($(Get-DirectValueExpression $concatArgument)))") }
+                        $stack.Add([pscustomobject]@{ Kind = 'DynamicString'; Value = "($($concatExpressions -join ' + '))" })
+                    }
+                    continue
+                }
+                if ($target.DeclaringType.FullName -eq 'System.String' -and $target.Name -eq 'Format' -and $parameters.Count -eq 2 -and $parameters[0].ParameterType.FullName -eq 'System.String' -and $parameters[1].ParameterType.FullName -eq 'System.Object[]' -and $target.ReturnType.FullName -eq 'System.String') {
+                    if ($stack.Count -lt 2) { throw 'Malformed IL: evaluation stack underflow at String.Format(string, object[]).' }
+                    $array = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                    $format = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                    if ($format.Kind -notin @('String','DynamicString') -or $array.Kind -ne 'DynamicObjectArray') { throw 'Unsupported IL: String.Format(string, object[]) requires a supported format string and object array.' }
+                    $formatExpression = Get-DirectValueExpression $format; $arrayExpression = Get-DirectValueExpression $array
+                    $stack.Add([pscustomobject]@{ Kind = 'DynamicString'; Value = "[string]::Format([string]($formatExpression), [object[]]($arrayExpression))" })
+                    continue
+                }
+                if ($target.DeclaringType.FullName -eq 'System.String' -and $target.Name -eq 'Format' -and $parameters.Count -in @(2,3,4) -and $parameters[0].ParameterType.FullName -eq 'System.String' -and @($parameters | Select-Object -Skip 1 | Where-Object { $_.ParameterType.FullName -ne 'System.Object' }).Count -eq 0 -and $target.ReturnType.FullName -eq 'System.String') {
+                    if ($stack.Count -lt $parameters.Count) { throw 'Malformed IL: evaluation stack underflow at String.Format.' }
+                    $formatArguments = New-Object object[] $parameters.Count
+                    for ($argumentIndex = $parameters.Count - 1; $argumentIndex -ge 0; $argumentIndex--) {
+                        $formatArguments[$argumentIndex] = $stack[$stack.Count - 1]
+                        $stack.RemoveAt($stack.Count - 1)
+                    }
+                    if ($formatArguments[0].Kind -notin @('String','DynamicString')) { throw 'Unsupported IL: String.Format format string type.' }
+                    $formatExpression = Get-DirectValueExpression $formatArguments[0]
+                    $boxedExpressions = New-Object 'System.Collections.Generic.List[string]'
+                    for ($argumentIndex = 1; $argumentIndex -lt $formatArguments.Count; $argumentIndex++) {
+                        $formatArgument = $formatArguments[$argumentIndex]
+                        if ($formatArgument.Kind -notin @('String','DynamicString','DynamicObject','Int32','DynamicInt32','Int64','DynamicInt64','UInt64','DynamicUInt64','Boolean','DynamicBoolean','Single','DynamicSingle','Double','DynamicDouble')) { throw ('Unsupported IL String.Format value type: {0}.' -f $formatArgument.Kind) }
+                        $boxedExpressions.Add("[object]($(Get-DirectValueExpression $formatArgument))")
+                    }
+                    $stack.Add([pscustomobject]@{ Kind = 'DynamicString'; Value = "[string]::Format([string]($formatExpression), $($boxedExpressions -join ', '))" })
+                    continue
+                }
+                if ($target.DeclaringType.FullName -eq 'System.String' -and $target.Name -eq 'Equals' -and $parameters.Count -in @(2,3) -and $parameters[0].ParameterType.FullName -eq 'System.String' -and $parameters[1].ParameterType.FullName -eq 'System.String' -and ($parameters.Count -eq 2 -or $parameters[2].ParameterType.FullName -eq 'System.StringComparison') -and $target.ReturnType.FullName -eq 'System.Boolean') {
+                    if ($stack.Count -lt $parameters.Count) { throw 'Malformed IL: evaluation stack underflow at String.Equals.' }
+                    $mode = if ($parameters.Count -eq 3) { $stack[$stack.Count - 1] } else { $null }
+                    if ($parameters.Count -eq 3) { $stack.RemoveAt($stack.Count - 1) }
                     $right = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
                     $left = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
                     if ($left.Kind -notin @('String','DynamicString') -or $right.Kind -notin @('String','DynamicString')) { throw 'Unsupported IL: String.Equals requires supported string operands.' }
-                    if ($left.Kind -eq 'String' -and $right.Kind -eq 'String') {
+                    if ($null -ne $mode -and $mode.Kind -notin @('Int32','DynamicInt32')) { throw 'Unsupported IL: String.Equals comparison mode is not an Int32 enum value.' }
+                    if ($left.Kind -eq 'String' -and $right.Kind -eq 'String' -and $null -eq $mode) {
                         $stack.Add([pscustomobject]@{ Kind = 'Boolean'; Value = [string]::Equals([string]$left.Value, [string]$right.Value, [StringComparison]::Ordinal) })
                     } else {
                         $leftExpression = Get-DirectValueExpression $left
                         $rightExpression = Get-DirectValueExpression $right
-                        $stack.Add([pscustomobject]@{ Kind = 'DynamicBoolean'; Value = "[string]::Equals([string]($leftExpression),[string]($rightExpression),[StringComparison]::Ordinal)" })
+                        $modeExpression = if ($null -eq $mode) { '[StringComparison]::Ordinal' } else { "[StringComparison]($(Get-DirectValueExpression $mode))" }
+                        $stack.Add([pscustomobject]@{ Kind = 'DynamicBoolean'; Value = "[string]::Equals($leftExpression,$rightExpression,$modeExpression)" })
+                    }
+                    continue
+                }
+                if ($target.DeclaringType.FullName -eq 'System.String' -and $target.Name -in @('Compare','CompareOrdinal') -and $parameters.Count -in @(2,3) -and $parameters[0].ParameterType.FullName -eq 'System.String' -and $parameters[1].ParameterType.FullName -eq 'System.String' -and ($parameters.Count -eq 2 -or ($target.Name -eq 'Compare' -and $parameters[2].ParameterType.FullName -eq 'System.StringComparison')) -and $target.ReturnType.FullName -eq 'System.Int32') {
+                    if ($stack.Count -lt $parameters.Count) { throw ('Malformed IL: evaluation stack underflow at String.{0}.' -f $target.Name) }
+                    $mode = if ($parameters.Count -eq 3) { $stack[$stack.Count - 1] } else { $null }
+                    if ($parameters.Count -eq 3) { $stack.RemoveAt($stack.Count - 1) }
+                    $right = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                    $left = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                    if ($left.Kind -notin @('String','DynamicString') -or $right.Kind -notin @('String','DynamicString')) { throw ('Unsupported IL: String.{0} requires supported string operands.' -f $target.Name) }
+                    if ($null -ne $mode -and $mode.Kind -notin @('Int32','DynamicInt32')) { throw ('Unsupported IL: String.{0} comparison mode is not an Int32 enum value.' -f $target.Name) }
+                    $compareMethod = if ($target.Name -eq 'CompareOrdinal') { 'CompareOrdinal' } else { 'Compare' }
+                    if ($null -ne $mode) {
+                        $leftExpression = Get-DirectValueExpression $left; $rightExpression = Get-DirectValueExpression $right
+                        $modeExpression = Get-DirectValueExpression $mode
+                        $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "[string]::Compare($leftExpression,$rightExpression,[StringComparison]($modeExpression))" })
+                    } elseif ($left.Kind -eq 'String' -and $right.Kind -eq 'String') {
+                        $compareResult = if ($compareMethod -eq 'CompareOrdinal') { [string]::CompareOrdinal([string]$left.Value, [string]$right.Value) } else { [string]::Compare([string]$left.Value, [string]$right.Value) }
+                        $stack.Add([pscustomobject]@{ Kind = 'Int32'; Value = [int]$compareResult })
+                    } else {
+                        $leftExpression = Get-DirectValueExpression $left; $rightExpression = Get-DirectValueExpression $right
+                        $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "[string]::$compareMethod($leftExpression,$rightExpression)" })
                     }
                     continue
                 }
@@ -909,6 +2839,14 @@ function Convert-SimpleManagedEntryPoint {
                     else { $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "[int]::Parse([string]($($value.Value)))" }) }
                     continue
                 }
+                if ($target.DeclaringType.FullName -eq 'System.UInt16' -and $target.Name -eq 'Parse' -and $parameters.Count -eq 1 -and $parameters[0].ParameterType.FullName -eq 'System.String' -and $target.ReturnType.FullName -eq 'System.UInt16') {
+                    if ($stack.Count -eq 0) { throw 'Malformed IL: evaluation stack underflow at UInt16.Parse.' }
+                    $value = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                    if ($value.Kind -notin @('String','DynamicString')) { throw 'Unsupported IL: UInt16.Parse requires a supported string value.' }
+                    if ($value.Kind -eq 'String') { $stack.Add([pscustomobject]@{ Kind = 'Int32'; Value = [int][uint16]::Parse([string]$value.Value) }) }
+                    else { $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "[int]([uint16]::Parse([string]($($value.Value))))" }) }
+                    continue
+                }
                 if ($target.DeclaringType.FullName -eq 'System.Int64' -and $target.Name -eq 'Parse' -and $parameters.Count -eq 1 -and $parameters[0].ParameterType.FullName -eq 'System.String' -and $target.ReturnType.FullName -eq 'System.Int64') {
                     if ($stack.Count -eq 0) { throw 'Malformed IL: evaluation stack underflow at Int64.Parse.' }
                     $value = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
@@ -920,9 +2858,22 @@ function Convert-SimpleManagedEntryPoint {
                     }
                     continue
                 }
+                if ($target.DeclaringType.FullName -in @('System.Single','System.Double') -and $target.Name -eq 'Parse' -and $parameters.Count -eq 1 -and $parameters[0].ParameterType.FullName -eq 'System.String' -and $target.ReturnType.FullName -eq $target.DeclaringType.FullName) {
+                    if ($stack.Count -eq 0) { throw ('Malformed IL: evaluation stack underflow at {0}.Parse.' -f $target.DeclaringType.Name) }
+                    $value = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                    if ($value.Kind -notin @('String','DynamicString')) { throw ('Unsupported IL: {0}.Parse requires a supported string value.' -f $target.DeclaringType.Name) }
+                    $numericKind = if ($target.DeclaringType.FullName -eq 'System.Single') { 'Single' } else { 'Double' }
+                    $numericType = if ($numericKind -eq 'Single') { 'single' } else { 'double' }
+                    if ($value.Kind -eq 'String') {
+                        $parsedNumber = if ($numericKind -eq 'Single') { [single]::Parse([string]$value.Value) } else { [double]::Parse([string]$value.Value) }
+                        $stack.Add([pscustomobject]@{ Kind = $numericKind; Value = $parsedNumber })
+                    }
+                    else { $stack.Add([pscustomobject]@{ Kind = ('Dynamic' + $numericKind); Value = "[$numericType]::Parse([string]($($value.Value)))" }) }
+                    continue
+                }
                 if ($target.DeclaringType.FullName -eq 'System.Math' -and $target.Name -in @('Abs','Min','Max') -and $parameters.Count -in @(1,2)) {
                     $numericType = $parameters[0].ParameterType.FullName
-                    if ($numericType -notin @('System.Int32','System.Int64') -or $target.ReturnType.FullName -ne $numericType) { throw ('Unsupported System.Math overload: {0}.' -f $target) }
+                    if ($numericType -notin @('System.Int32','System.Int64','System.Single','System.Double') -or $target.ReturnType.FullName -ne $numericType) { throw ('Unsupported System.Math overload: {0}.' -f $target) }
                     if (($target.Name -eq 'Abs' -and $parameters.Count -ne 1) -or ($target.Name -in @('Min','Max') -and $parameters.Count -ne 2)) { throw ('Malformed System.Math overload: {0}.' -f $target.Name) }
                     for ($parameterIndex = 0; $parameterIndex -lt $parameters.Count; $parameterIndex++) {
                         if ($parameters[$parameterIndex].ParameterType.FullName -ne $numericType) { throw 'Unsupported mixed numeric System.Math overload.' }
@@ -933,21 +2884,26 @@ function Convert-SimpleManagedEntryPoint {
                         $mathArguments[$argumentIndex] = $stack[$stack.Count - 1]
                         $stack.RemoveAt($stack.Count - 1)
                     }
-                    $expectedKinds = if ($numericType -eq 'System.Int32') { @('Int32','DynamicInt32') } else { @('Int64','DynamicInt64') }
+                    $expectedKinds = switch ($numericType) {
+                        'System.Int32' { @('Int32','DynamicInt32') }
+                        'System.UInt16' { @('Int32','DynamicInt32') }
+                        'System.Int64' { @('Int64','DynamicInt64') }
+                        'System.Single' { @('Single','DynamicSingle') }
+                        'System.Double' { @('Double','DynamicDouble') }
+                    }
                     foreach ($mathArgument in $mathArguments) { if ($mathArgument.Kind -notin $expectedKinds) { throw ('Unsupported Math.{0} argument kind: {1}.' -f $target.Name, $mathArgument.Kind) } }
-                    $psNumericType = if ($numericType -eq 'System.Int32') { 'int' } else { 'long' }
+                    $psNumericType = switch ($numericType) { 'System.Int32' { 'int' } 'System.Int64' { 'long' } 'System.Single' { 'single' } 'System.Double' { 'double' } }
                     if (@($mathArguments | Where-Object { $_.Kind -like 'Dynamic*' }).Count -eq 0) {
+                        $mathValues = New-Object object[] $mathArguments.Count
+                        for ($mathIndex = 0; $mathIndex -lt $mathArguments.Count; $mathIndex++) { $mathValues[$mathIndex] = [Convert]::ChangeType($mathArguments[$mathIndex].Value, [type]([type]::GetType($numericType)), [Globalization.CultureInfo]::InvariantCulture) }
                         if ($target.Name -eq 'Abs') {
-                            if ($numericType -eq 'System.Int32') { $mathResult = [Math]::Abs([int]$mathArguments[0].Value) }
-                            else { $mathResult = [Math]::Abs([long]$mathArguments[0].Value) }
+                            $mathResult = [Math]::Abs($mathValues[0])
                         } elseif ($target.Name -eq 'Min') {
-                            if ($numericType -eq 'System.Int32') { $mathResult = [Math]::Min([int]$mathArguments[0].Value, [int]$mathArguments[1].Value) }
-                            else { $mathResult = [Math]::Min([long]$mathArguments[0].Value, [long]$mathArguments[1].Value) }
+                            $mathResult = [Math]::Min($mathValues[0], $mathValues[1])
                         } else {
-                            if ($numericType -eq 'System.Int32') { $mathResult = [Math]::Max([int]$mathArguments[0].Value, [int]$mathArguments[1].Value) }
-                            else { $mathResult = [Math]::Max([long]$mathArguments[0].Value, [long]$mathArguments[1].Value) }
+                            $mathResult = [Math]::Max($mathValues[0], $mathValues[1])
                         }
-                        $resultKind = if ($numericType -eq 'System.Int32') { 'Int32' } else { 'Int64' }
+                        $resultKind = switch ($numericType) { 'System.Int32' { 'Int32' } 'System.Int64' { 'Int64' } 'System.Single' { 'Single' } 'System.Double' { 'Double' } }
                         $stack.Add([pscustomobject]@{ Kind = $resultKind; Value = $mathResult })
                     } else {
                         $mathCodes = New-Object 'System.Collections.Generic.List[string]'
@@ -956,8 +2912,61 @@ function Convert-SimpleManagedEntryPoint {
                             $mathCodes.Add("[$psNumericType]($mathExpression)")
                         }
                         $mathCall = "[Math]::$($target.Name)($($mathCodes -join ', '))"
-                        $resultKind = if ($numericType -eq 'System.Int32') { 'DynamicInt32' } else { 'DynamicInt64' }
+                        $resultKind = switch ($numericType) { 'System.Int32' { 'DynamicInt32' } 'System.Int64' { 'DynamicInt64' } 'System.Single' { 'DynamicSingle' } 'System.Double' { 'DynamicDouble' } }
                         $stack.Add([pscustomobject]@{ Kind = $resultKind; Value = $mathCall })
+                    }
+                    continue
+                }
+                if ($target.DeclaringType.FullName -eq 'System.Math' -and $target.Name -in @('Sqrt','Pow','Round','Floor','Ceiling','Truncate','Sin','Cos','Tan','Asin','Acos','Atan','Atan2','Exp','Log','Log10','Sinh','Cosh','Tanh')) {
+                    if ($target.ReturnType.FullName -ne 'System.Double') { throw ('Unsupported System.Math return type: {0}.' -f $target) }
+                    $validSignature = $false
+                    if ($target.Name -in @('Pow','Atan2') -or ($target.Name -eq 'Log' -and $parameters.Count -eq 2)) { $validSignature = ($parameters.Count -eq 2 -and @($parameters | Where-Object { $_.ParameterType.FullName -ne 'System.Double' }).Count -eq 0) }
+                    elseif ($target.Name -eq 'Round' -and $parameters.Count -eq 2) { $validSignature = ($parameters[0].ParameterType.FullName -eq 'System.Double' -and $parameters[1].ParameterType.FullName -eq 'System.Int32') }
+                    else { $validSignature = ($parameters.Count -eq 1 -and $parameters[0].ParameterType.FullName -eq 'System.Double') }
+                    if (-not $validSignature) { throw ('Unsupported System.Math overload: {0}.' -f $target) }
+                    if ($stack.Count -lt $parameters.Count) { throw ('Malformed IL: evaluation stack underflow at Math.{0}.' -f $target.Name) }
+                    $mathArguments = New-Object object[] $parameters.Count
+                    for ($argumentIndex = $parameters.Count - 1; $argumentIndex -ge 0; $argumentIndex--) {
+                        $mathArguments[$argumentIndex] = $stack[$stack.Count - 1]
+                        $stack.RemoveAt($stack.Count - 1)
+                    }
+                    for ($argumentIndex = 0; $argumentIndex -lt $mathArguments.Count; $argumentIndex++) {
+                        $expectedKind = if ($parameters[$argumentIndex].ParameterType.FullName -eq 'System.Double') { @('Double','DynamicDouble') } else { @('Int32','DynamicInt32') }
+                        if ($mathArguments[$argumentIndex].Kind -notin $expectedKind) { throw ('Unsupported Math.{0} argument kind: {1}.' -f $target.Name, $mathArguments[$argumentIndex].Kind) }
+                    }
+                    $mathCodes = New-Object 'System.Collections.Generic.List[string]'
+                    $allStatic = $true
+                    foreach ($mathArgument in $mathArguments) {
+                        $mathCodes.Add("[$(if($mathArgument.Kind -in @('Int32','DynamicInt32')){'int'}else{'double'})]($(Get-DirectValueExpression $mathArgument))")
+                        if ($mathArgument.Kind -like 'Dynamic*') { $allStatic = $false }
+                    }
+                    if ($allStatic) {
+                        $staticValues = New-Object object[] $mathArguments.Count
+                        for ($argumentIndex = 0; $argumentIndex -lt $mathArguments.Count; $argumentIndex++) { $staticValues[$argumentIndex] = $mathArguments[$argumentIndex].Value }
+                        $mathResult = switch ($target.Name) {
+                            'Sqrt' { [Math]::Sqrt([double]$staticValues[0]) }
+                            'Pow' { [Math]::Pow([double]$staticValues[0], [double]$staticValues[1]) }
+                            'Sin' { [Math]::Sin([double]$staticValues[0]) }
+                            'Cos' { [Math]::Cos([double]$staticValues[0]) }
+                            'Tan' { [Math]::Tan([double]$staticValues[0]) }
+                            'Asin' { [Math]::Asin([double]$staticValues[0]) }
+                            'Acos' { [Math]::Acos([double]$staticValues[0]) }
+                            'Atan' { [Math]::Atan([double]$staticValues[0]) }
+                            'Atan2' { [Math]::Atan2([double]$staticValues[0], [double]$staticValues[1]) }
+                            'Exp' { [Math]::Exp([double]$staticValues[0]) }
+                            'Log' { if ($staticValues.Count -eq 1) { [Math]::Log([double]$staticValues[0]) } else { [Math]::Log([double]$staticValues[0], [double]$staticValues[1]) } }
+                            'Log10' { [Math]::Log10([double]$staticValues[0]) }
+                            'Sinh' { [Math]::Sinh([double]$staticValues[0]) }
+                            'Cosh' { [Math]::Cosh([double]$staticValues[0]) }
+                            'Tanh' { [Math]::Tanh([double]$staticValues[0]) }
+                            'Round' { if ($staticValues.Count -eq 1) { [Math]::Round([double]$staticValues[0]) } else { [Math]::Round([double]$staticValues[0], [int]$staticValues[1]) } }
+                            'Floor' { [Math]::Floor([double]$staticValues[0]) }
+                            'Ceiling' { [Math]::Ceiling([double]$staticValues[0]) }
+                            'Truncate' { [Math]::Truncate([double]$staticValues[0]) }
+                        }
+                        $stack.Add([pscustomobject]@{ Kind = 'Double'; Value = [double]$mathResult })
+                    } else {
+                        $stack.Add([pscustomobject]@{ Kind = 'DynamicDouble'; Value = "[Math]::$($target.Name)($($mathCodes -join ', '))" })
                     }
                     continue
                 }
@@ -985,25 +2994,68 @@ function Convert-SimpleManagedEntryPoint {
                     $output.Add("[Console]::$($target.Name)([string]::Format([string]($formatExpression), $formattedArguments))")
                     continue
                 }
+                if ($target.Module.ModuleVersionId -eq $entry.Module.ModuleVersionId -and $target.IsStatic) {
+                    if ($stack.Count -lt $parameters.Count) { throw 'Malformed IL: evaluation stack underflow at a static helper call.' }
+                    $helperArguments = New-Object object[] $parameters.Count
+                    for ($argumentIndex = $parameters.Count - 1; $argumentIndex -ge 0; $argumentIndex--) {
+                        $helperArguments[$argumentIndex] = $stack[$stack.Count - 1]
+                        $stack.RemoveAt($stack.Count - 1)
+                    }
+                    $helperResult = Convert-ManagedStaticHelperCall -Method $target -Arguments $helperArguments -Commands $output
+                    $expectedReturnKinds = switch ($target.ReturnType.FullName) {
+                        'System.Void' { @('Void') }
+                        'System.Int32' { @('Int32','DynamicInt32') }
+                        'System.UInt16' { @('Int32','DynamicInt32') }
+                        'System.Int64' { @('Int64','DynamicInt64') }
+                        'System.String' { @('String','DynamicString') }
+                        'System.Char' { @('Int32','DynamicInt32') }
+                        'System.String[]' { @('StringArray','StringArrayLiteral','DynamicStringArray') }
+                        'System.Char[]' { @('CharArray','DynamicCharArray') }
+                        'System.Int32[]' { @('DynamicInt32Array') }
+                        'System.Int64[]' { @('DynamicInt64Array') }
+                        'System.Boolean[]' { @('DynamicBooleanArray') }
+                        'System.Byte[]' { @('DynamicByteArray') }
+                        'System.Int16[]' { @('DynamicInt16Array') }
+                        'System.UInt16[]' { @('DynamicUInt16Array') }
+                        'System.Single' { @('Single','DynamicSingle') }
+                        'System.Double' { @('Double','DynamicDouble') }
+                        'System.Single[]' { @('DynamicSingleArray') }
+                        'System.Double[]' { @('DynamicDoubleArray') }
+                        'System.Boolean' { @('Boolean','DynamicBoolean') }
+                        default { @() }
+                    }
+                    if ($helperResult.Kind -notin $expectedReturnKinds) { throw ('Unsupported static helper return type: {0}.' -f $target.ReturnType.FullName) }
+                    if ($target.ReturnType.FullName -ne 'System.Void') { $stack.Add($helperResult) }
+                    continue
+                }
                 if ($target.DeclaringType.FullName -ne 'System.Console' -or $target.Name -notin @('Write','WriteLine') -or $parameters.Count -gt 1) {
                     throw 'Unsupported IL call. Supported calls are String.Concat, basic Console.Write/WriteLine, and formatted Console.Write/WriteLine.'
                 }
                 if ($parameters.Count -eq 0) { $output.Add("[Console]::$($target.Name)()"); continue }
                 if ($stack.Count -eq 0) { throw ('Malformed IL: evaluation stack underflow at Console.{0}.' -f $target.Name) }
                 $value = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
-                $expected = if ($parameters[0].ParameterType.FullName -eq 'System.String') { @('String','DynamicString') } elseif ($parameters[0].ParameterType.FullName -eq 'System.Int32') { @('Int32','DynamicInt32') } elseif ($parameters[0].ParameterType.FullName -eq 'System.Int64') { @('Int64','DynamicInt64') } elseif ($parameters[0].ParameterType.FullName -eq 'System.UInt64') { @('UInt64','DynamicUInt64') } elseif ($parameters[0].ParameterType.FullName -eq 'System.Boolean') { @('Boolean','DynamicBoolean') } else { @() }
+                $isCharArgument = $parameters[0].ParameterType.FullName -eq 'System.Char'
+                $isUInt16Argument = $parameters[0].ParameterType.FullName -eq 'System.UInt16'
+                $expected = if ($parameters[0].ParameterType.FullName -eq 'System.String') { @('String','DynamicString') } elseif ($parameters[0].ParameterType.FullName -eq 'System.Int32' -or $isCharArgument -or $isUInt16Argument) { @('Int32','DynamicInt32') } elseif ($parameters[0].ParameterType.FullName -eq 'System.Int64') { @('Int64','DynamicInt64') } elseif ($parameters[0].ParameterType.FullName -eq 'System.UInt64') { @('UInt64','DynamicUInt64') } elseif ($parameters[0].ParameterType.FullName -eq 'System.Boolean') { @('Boolean','DynamicBoolean') } elseif ($parameters[0].ParameterType.FullName -eq 'System.Single') { @('Single','DynamicSingle') } elseif ($parameters[0].ParameterType.FullName -eq 'System.Double') { @('Double','DynamicDouble') } else { @() }
                 if ($value.Kind -notin $expected) { throw ('Unsupported IL: Console.{0} argument type is not supported.' -f $target.Name) }
-                if ($value.Kind -eq 'String') {
+                if ($isCharArgument) {
+                    if ($value.Kind -eq 'DynamicInt32') { $output.Add("[Console]::$($target.Name)([char]($($value.Value)))") }
+                    else { $output.Add("[Console]::$($target.Name)([char]$([int]$value.Value))") }
+                } elseif ($isUInt16Argument) {
+                    if ($value.Kind -eq 'DynamicInt32') { $output.Add("[Console]::$($target.Name)([uint16]($($value.Value)))") }
+                    else { $output.Add("[Console]::$($target.Name)([uint16]$([int]$value.Value))") }
+                } elseif ($value.Kind -eq 'String') {
                     $literalBytes = [Text.Encoding]::UTF8.GetBytes([string]$value.Value)
                     $literalBase64 = [Convert]::ToBase64String($literalBytes)
                     $output.Add("[Console]::$($target.Name)([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$literalBase64')))")
                 } elseif ($value.Kind -eq 'Boolean') {
                     $boolLiteral = if ($value.Value) { '$true' } else { '$false' }
                     $output.Add("[Console]::$($target.Name)($boolLiteral)")
-                } elseif ($value.Kind -eq 'DynamicString' -or $value.Kind -eq 'DynamicInt32' -or $value.Kind -eq 'DynamicInt64' -or $value.Kind -eq 'DynamicUInt64' -or $value.Kind -eq 'DynamicBoolean') {
+                } elseif ($value.Kind -eq 'DynamicString' -or $value.Kind -eq 'DynamicInt32' -or $value.Kind -eq 'DynamicInt64' -or $value.Kind -eq 'DynamicUInt64' -or $value.Kind -eq 'DynamicBoolean' -or $value.Kind -eq 'DynamicSingle' -or $value.Kind -eq 'DynamicDouble') {
                     $output.Add("[Console]::$($target.Name)($($value.Value))")
                 } elseif ($value.Kind -eq 'UInt64') { $output.Add("[Console]::$($target.Name)([uint64]$([uint64]$value.Value))")
                 } elseif ($value.Kind -eq 'Int64') { $output.Add("[Console]::$($target.Name)([long]$([long]$value.Value))")
+                } elseif ($value.Kind -eq 'Single' -or $value.Kind -eq 'Double') { $output.Add("[Console]::$($target.Name)($(Get-DirectValueExpression $value))")
                 } else { $output.Add("[Console]::$($target.Name)($([int]$value.Value))") }
                 continue
             }
@@ -1013,6 +3065,40 @@ function Convert-SimpleManagedEntryPoint {
                 $offset += 4
                 $target = $entry.Module.ResolveMethod($token)
                 $parameters = @($target.GetParameters())
+                if ($target.DeclaringType.FullName -eq 'System.String' -and $stack.Count -gt $parameters.Count) {
+                    $receiverCandidate = $stack[$stack.Count - $parameters.Count - 1]
+                    if ($receiverCandidate.Kind -eq 'String' -and $null -eq $receiverCandidate.Value) { throw 'Unsupported IL: a null String instance method must throw NullReferenceException at runtime.' }
+                }
+                if ($target.DeclaringType.FullName -eq 'System.String' -and $target.Name -eq 'get_Chars' -and $parameters.Count -eq 1 -and $parameters[0].ParameterType.FullName -eq 'System.Int32' -and $target.ReturnType.FullName -eq 'System.Char') {
+                    if ($stack.Count -lt 2) { throw 'Malformed IL: evaluation stack underflow at String.Chars.' }
+                    $index = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                    $receiver = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                    if ($receiver.Kind -notin @('String','DynamicString') -or $index.Kind -notin @('Int32','DynamicInt32')) { throw 'Unsupported IL: String.Chars requires a supported string and Int32 index.' }
+                    if ($receiver.Kind -eq 'String' -and $index.Kind -eq 'Int32') {
+                        if ($index.Value -lt 0 -or $index.Value -ge ([string]$receiver.Value).Length) { throw 'Unsupported IL: constant String.Chars index is out of range.' }
+                        $stack.Add([pscustomobject]@{ Kind = 'Int32'; Value = [int][char]([string]$receiver.Value[[int]$index.Value]) })
+                    } else {
+                        $receiverExpression = Get-DirectValueExpression $receiver
+                        $indexExpression = Get-DirectValueExpression $index
+                        $stack.Add([pscustomobject]@{ Kind = 'DynamicInt32'; Value = "(Get-TranslatedStringCharacter -Value ([string]($receiverExpression)) -Index ([int]($indexExpression)))" })
+                    }
+                    continue
+                }
+                if ($target.DeclaringType.FullName -eq 'System.String' -and $target.Name -eq 'ToCharArray' -and $parameters.Count -eq 0 -and $target.ReturnType.FullName -eq 'System.Char[]') {
+                    if ($stack.Count -eq 0) { throw 'Malformed IL: evaluation stack underflow at String.ToCharArray.' }
+                    $receiver = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                    if ($receiver.Kind -notin @('String','DynamicString')) { throw 'Unsupported IL: String.ToCharArray requires a supported string.' }
+                    if ($receiver.Kind -eq 'String') {
+                        $stack.Add([pscustomobject]@{ Kind = 'CharArray'; Value = ([string]$receiver.Value).ToCharArray() })
+                    } else {
+                        $receiverExpression = Get-DirectValueExpression $receiver
+                        $temporaryName = '$script:TranslatedTemporary{0}' -f $nextTemporary
+                        $nextTemporary++
+                        $output.Add("$temporaryName = ([string]($receiverExpression)).ToCharArray()")
+                        $stack.Add([pscustomobject]@{ Kind = 'DynamicCharArray'; Value = $temporaryName })
+                    }
+                    continue
+                }
                 $isStringSplit = $target.DeclaringType.FullName -eq 'System.String' -and $target.Name -eq 'Split' -and $target.ReturnType.FullName -eq 'System.String[]' -and (($parameters.Count -eq 1 -and $parameters[0].ParameterType.FullName -eq 'System.Char[]') -or ($parameters.Count -eq 2 -and $parameters[0].ParameterType.FullName -eq 'System.Char[]' -and $parameters[1].ParameterType.FullName -eq 'System.StringSplitOptions'))
                 if ($isStringSplit) {
                     if ($stack.Count -lt ($parameters.Count + 1)) { throw 'Malformed IL: evaluation stack underflow at String.Split.' }
@@ -1178,9 +3264,20 @@ function Convert-SimpleManagedEntryPoint {
                     }
                     continue
                 }
+                if ($target.DeclaringType.FullName -eq 'System.String' -and $target.Name -eq 'Equals' -and $parameters.Count -eq 2 -and $parameters[0].ParameterType.FullName -eq 'System.String' -and $parameters[1].ParameterType.FullName -eq 'System.StringComparison' -and $target.ReturnType.FullName -eq 'System.Boolean') {
+                    if ($stack.Count -lt 3) { throw 'Malformed IL: evaluation stack underflow at String.Equals instance call.' }
+                    $mode = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                    $argument = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                    $receiver = $stack[$stack.Count - 1]; $stack.RemoveAt($stack.Count - 1)
+                    if ($receiver.Kind -notin @('String','DynamicString') -or $argument.Kind -notin @('String','DynamicString') -or $mode.Kind -notin @('Int32','DynamicInt32')) { throw 'Unsupported IL: String.Equals instance call requires string operands and a StringComparison value.' }
+                    $receiverExpression = Get-DirectValueExpression $receiver; $argumentExpression = Get-DirectValueExpression $argument; $modeExpression = Get-DirectValueExpression $mode
+                    $stack.Add([pscustomobject]@{ Kind = 'DynamicBoolean'; Value = "[string]::Equals($receiverExpression,$argumentExpression,[StringComparison]($modeExpression))" })
+                    continue
+                }
                 throw ('Unsupported IL virtual call: {0}.{1}.' -f $target.DeclaringType.FullName, $target.Name)
             }
             0x2a { # ret
+                if ($pendingPreTestBranches.Count -gt 0) { throw 'Unsupported IL: an unconditional forward branch could not be paired with a runtime loop back edge.' }
                 if ($entry.ReturnType.FullName -eq 'System.Int32') {
                     if ($stack.Count -ne 1 -or $stack[0].Kind -notin @('Int32','DynamicInt32')) { throw 'Unsupported IL: an Int32 Main return must leave exactly one Int32 value.' }
                     $returnValue = $stack[0]
@@ -1208,7 +3305,7 @@ function Convert-SimpleManagedEntryPoint {
                     if ($op -eq 0xfe0c) { $stack.Add($locals[$index]) }
                     else {
                         if ($stack.Count -eq 0) { throw 'Malformed IL: evaluation stack underflow.' }
-                        $locals[$index] = ConvertTo-DirectLocalValue $stack[$stack.Count - 1] $body.LocalVariables[$index].LocalType.FullName; $stack.RemoveAt($stack.Count - 1)
+                        $locals[$index] = Set-DirectLocalValue $stack[$stack.Count - 1] $body.LocalVariables[$index].LocalType.FullName $index $output $runtimeLoopLocals; $stack.RemoveAt($stack.Count - 1)
                     }
                     continue
                 }
@@ -1219,411 +3316,6 @@ function Convert-SimpleManagedEntryPoint {
     }
     if (-not $returned) { throw 'Unsupported IL: entry point has no final ret instruction.' }
     return $output.ToArray()
-}
-
-function Get-WhitelistedIlCallName {
-    param(
-        [Parameter(Mandatory = $true)] $Method,
-        [switch] $Virtual
-    )
-    $parameters = @($Method.GetParameters())
-    $typeName = $Method.DeclaringType.FullName
-    if ($typeName -eq 'System.Console' -and $Method.Name -eq 'ReadLine' -and $parameters.Count -eq 0 -and $Method.ReturnType.FullName -eq 'System.String') { return 'call.readline' }
-    if ($typeName -eq 'System.Console' -and $Method.Name -eq 'WriteLine' -and $parameters.Count -eq 0) { return 'call.writeline.empty' }
-    if ($typeName -eq 'System.Console' -and $Method.Name -eq 'WriteLine' -and $parameters.Count -eq 1 -and $parameters[0].ParameterType.FullName -in @('System.String','System.Int32','System.Int64','System.Boolean')) { return 'call.writeline' }
-    if ($typeName -eq 'System.Console' -and $Method.Name -eq 'WriteLine' -and $parameters.Count -eq 2 -and $parameters[0].ParameterType.FullName -eq 'System.String' -and $parameters[1].ParameterType.FullName -eq 'System.Object') { return 'call.writeline.format1' }
-    if ($typeName -eq 'System.Console' -and $Method.Name -eq 'WriteLine' -and $parameters.Count -eq 3 -and $parameters[0].ParameterType.FullName -eq 'System.String' -and $parameters[1].ParameterType.FullName -eq 'System.Object' -and $parameters[2].ParameterType.FullName -eq 'System.Object') { return 'call.writeline.format2' }
-    if ($typeName -eq 'System.String' -and $Method.Name -eq 'Concat' -and $parameters.Count -eq 2 -and $parameters[0].ParameterType.FullName -eq 'System.String' -and $parameters[1].ParameterType.FullName -eq 'System.String') { return 'call.concat2' }
-    if ($typeName -eq 'System.String' -and $Method.Name -eq 'Format' -and $parameters.Count -eq 2 -and $parameters[0].ParameterType.FullName -eq 'System.String' -and $parameters[1].ParameterType.FullName -eq 'System.Object') { return 'call.string.format1' }
-    if ($typeName -eq 'System.String' -and $Method.Name -eq 'Format' -and $parameters.Count -eq 3 -and $parameters[0].ParameterType.FullName -eq 'System.String' -and $parameters[1].ParameterType.FullName -eq 'System.Object' -and $parameters[2].ParameterType.FullName -eq 'System.Object') { return 'call.string.format2' }
-    if ($typeName -eq 'System.Int32' -and $Method.Name -eq 'Parse' -and $parameters.Count -eq 1 -and $parameters[0].ParameterType.FullName -eq 'System.String' -and $Method.ReturnType.FullName -eq 'System.Int32') { return 'call.int32.parse' }
-    if ($typeName -eq 'System.Int64' -and $Method.Name -eq 'Parse' -and $parameters.Count -eq 1 -and $parameters[0].ParameterType.FullName -eq 'System.String' -and $Method.ReturnType.FullName -eq 'System.Int64') { return 'call.int64.parse' }
-    if ($Virtual -and $typeName -eq 'System.String' -and $Method.Name -eq 'get_Length' -and $parameters.Count -eq 0 -and $Method.ReturnType.FullName -eq 'System.Int32') { return 'call.string.length' }
-    if ($Virtual -and $typeName -eq 'System.String' -and $Method.Name -eq 'ToUpperInvariant' -and $parameters.Count -eq 0) { return 'call.string.upper' }
-    if ($Virtual -and $typeName -eq 'System.String' -and $Method.Name -eq 'ToLowerInvariant' -and $parameters.Count -eq 0) { return 'call.string.lower' }
-    if ($Virtual -and $typeName -eq 'System.String' -and $Method.Name -eq 'Equals' -and $parameters.Count -eq 1 -and $parameters[0].ParameterType.FullName -eq 'System.String' -and $Method.ReturnType.FullName -eq 'System.Boolean') { return 'call.string.equals' }
-    throw ('Unsupported external call: {0}.{1}.' -f $typeName, $Method.Name)
-}
-
-function Convert-ManagedEntryPointVm {
-    param([Parameter(Mandatory = $true)][string] $AssemblyPath)
-
-    # This fallback emits a PowerShell interpreter plus the decoded, whitelisted IL.
-    # The original assembly is loaded only in reflection-only context and is never invoked.
-    $assembly = [Reflection.Assembly]::ReflectionOnlyLoadFrom($AssemblyPath)
-    $entry = $assembly.EntryPoint
-    if ($null -eq $entry) { throw 'The managed assembly has no entry point.' }
-    $entryParameters = @($entry.GetParameters())
-    if (-not $entry.IsStatic -or $entryParameters.Count -gt 1 -or ($entryParameters.Count -eq 1 -and $entryParameters[0].ParameterType.FullName -ne 'System.String[]')) {
-        throw 'Unsupported managed entry point signature for PowerShell IL interpretation.'
-    }
-    if ($entry.ReturnType.FullName -notin @('System.Void','System.Int32')) { throw 'Unsupported managed entry point return type.' }
-
-    $methodQueue = New-Object 'System.Collections.Generic.Queue[object]'
-    $methodIds = @{}
-    $methodRecords = New-Object 'System.Collections.Generic.List[object]'
-    $entryToken = [string]$entry.MetadataToken
-    $methodIds[$entryToken] = 0
-    $methodQueue.Enqueue($entry)
-    while ($methodQueue.Count -gt 0) {
-    $currentMethod = $methodQueue.Dequeue()
-    $methodId = [int]$methodIds[[string]$currentMethod.MetadataToken]
-    $methodParameters = @($currentMethod.GetParameters())
-    if (-not $currentMethod.IsStatic) { throw 'Only static managed methods are currently translated.' }
-    $parameterKinds = New-Object 'System.Collections.Generic.List[string]'
-    foreach ($parameter in $methodParameters) {
-        if ($parameter.ParameterType.IsByRef) { throw 'By-reference method parameters are unsupported.' }
-        switch ($parameter.ParameterType.FullName) {
-            'System.Int32' { $parameterKinds.Add('Int32') }
-            'System.Int64' { $parameterKinds.Add('Int64') }
-            'System.String' { $parameterKinds.Add('String') }
-            'System.Boolean' { $parameterKinds.Add('Boolean') }
-            'System.String[]' { $parameterKinds.Add('StringArray') }
-            default { throw ('Unsupported method parameter type: {0}.' -f $parameter.ParameterType.FullName) }
-        }
-    }
-    if ($currentMethod.ReturnType.FullName -notin @('System.Void','System.Int32','System.Int64','System.String','System.Boolean')) { throw ('Unsupported method return type: {0}.' -f $currentMethod.ReturnType.FullName) }
-    $body = $currentMethod.GetMethodBody()
-    if ($null -eq $body) { throw 'A managed method has no readable IL body.' }
-    if (-not $body.InitLocals -and $body.LocalVariables.Count -gt 0) { throw 'Uninitialized local variables are unsupported.' }
-
-    $localKinds = New-Object 'System.Collections.Generic.List[string]'
-    foreach ($local in $body.LocalVariables) {
-        switch ($local.LocalType.FullName) {
-            'System.Int32' { $localKinds.Add('Int32') }
-            'System.Int64' { $localKinds.Add('Int64') }
-            'System.String' { $localKinds.Add('String') }
-            'System.Boolean' { $localKinds.Add('Boolean') }
-            default { throw ('Unsupported IL local type: {0}.' -f $local.LocalType.FullName) }
-        }
-    }
-
-    $bytes = $body.GetILAsByteArray()
-    $decoded = New-Object 'System.Collections.Generic.List[object]'
-    $offset = 0
-    while ($offset -lt $bytes.Length) {
-        $start = $offset
-        $op = [int]$bytes[$offset]
-        $offset++
-        if ($op -eq 0xfe) {
-            if ($offset -ge $bytes.Length) { throw 'Malformed two-byte IL opcode.' }
-            $op = 0xfe00 -bor [int]$bytes[$offset]
-            $offset++
-        }
-        $name = $null
-        $argument = $null
-        $branchOffsets = @()
-        switch ($op) {
-            0x00 { $name = 'nop' }
-            0x02 { $name = 'ldarg'; $argument = 0 }
-            0x03 { $name = 'ldarg'; $argument = 1 }
-            0x04 { $name = 'ldarg'; $argument = 2 }
-            0x05 { $name = 'ldarg'; $argument = 3 }
-            0x06 { $name = 'ldloc.0' }
-            0x07 { $name = 'ldloc.1' }
-            0x08 { $name = 'ldloc.2' }
-            0x09 { $name = 'ldloc.3' }
-            0x0a { $name = 'stloc.0' }
-            0x0b { $name = 'stloc.1' }
-            0x0c { $name = 'stloc.2' }
-            0x0d { $name = 'stloc.3' }
-            0x0e { if ($offset -ge $bytes.Length) { throw 'Malformed ldarg.s.' }; $name = 'ldarg'; $argument = [int]$bytes[$offset]; $offset++ }
-            0x11 { if ($offset -ge $bytes.Length) { throw 'Malformed ldloc.s.' }; $name = 'ldloc'; $argument = [int]$bytes[$offset]; $offset++ }
-            0x13 { if ($offset -ge $bytes.Length) { throw 'Malformed stloc.s.' }; $name = 'stloc'; $argument = [int]$bytes[$offset]; $offset++ }
-            0x14 { $name = 'ldnull' }
-            0x15 { $name = 'ldc.i4'; $argument = -1 }
-            0x1f { if ($offset -ge $bytes.Length) { throw 'Malformed ldc.i4.s.' }; $name = 'ldc.i4'; $argument = [int]$bytes[$offset]; if ($argument -ge 128) { $argument -= 256 }; $offset++ }
-            0x20 { if (($offset + 4) -gt $bytes.Length) { throw 'Malformed ldc.i4.' }; $name = 'ldc.i4'; $argument = [BitConverter]::ToInt32($bytes, $offset); $offset += 4 }
-            0x21 { if (($offset + 8) -gt $bytes.Length) { throw 'Malformed ldc.i8.' }; $name = 'ldc.i8'; $argument = [BitConverter]::ToInt64($bytes, $offset); $offset += 8 }
-            0x25 { $name = 'dup' }
-            0x26 { $name = 'pop' }
-            0x28 {
-                if (($offset + 4) -gt $bytes.Length) { throw 'Malformed call token.' }
-                $token = [BitConverter]::ToInt32($bytes, $offset); $offset += 4
-                $target = $currentMethod.Module.ResolveMethod($token)
-                if ($target.Module.ModuleVersionId -eq $entry.Module.ModuleVersionId) {
-                    if (-not $target.IsStatic -or $target.IsGenericMethod) { throw 'Only non-generic static calls within the EXE are currently translated.' }
-                    $targetKey = [string]$target.MetadataToken
-                    if (-not $methodIds.ContainsKey($targetKey)) {
-                        $methodIds[$targetKey] = $methodIds.Count
-                        $methodQueue.Enqueue($target)
-                    }
-                    $name = 'call.internal'
-                    $argument = [int]$methodIds[$targetKey]
-                } else {
-                    $name = Get-WhitelistedIlCallName -Method $target
-                    if ($name -eq 'call.writeline') { $argument = $target.GetParameters()[0].ParameterType.FullName }
-                }
-            }
-            0x6f {
-                if (($offset + 4) -gt $bytes.Length) { throw 'Malformed callvirt token.' }
-                $token = [BitConverter]::ToInt32($bytes, $offset); $offset += 4
-                $target = $currentMethod.Module.ResolveMethod($token)
-                $name = Get-WhitelistedIlCallName -Method $target -Virtual
-            }
-            0x2a { $name = 'ret' }
-            0x2b { if ($offset -ge $bytes.Length) { throw 'Malformed short branch.' }; $name = 'br'; $d = [int]$bytes[$offset]; if ($d -ge 128) { $d -= 256 }; $offset++; $branchOffsets = @($offset + $d) }
-            0x2c { if ($offset -ge $bytes.Length) { throw 'Malformed short branch.' }; $name = 'brfalse'; $d = [int]$bytes[$offset]; if ($d -ge 128) { $d -= 256 }; $offset++; $branchOffsets = @($offset + $d) }
-            0x2d { if ($offset -ge $bytes.Length) { throw 'Malformed short branch.' }; $name = 'brtrue'; $d = [int]$bytes[$offset]; if ($d -ge 128) { $d -= 256 }; $offset++; $branchOffsets = @($offset + $d) }
-            0x2e { if ($offset -ge $bytes.Length) { throw 'Malformed short branch.' }; $name = 'beq'; $d = [int]$bytes[$offset]; if ($d -ge 128) { $d -= 256 }; $offset++; $branchOffsets = @($offset + $d) }
-            0x2f { if ($offset -ge $bytes.Length) { throw 'Malformed short branch.' }; $name = 'bge'; $d = [int]$bytes[$offset]; if ($d -ge 128) { $d -= 256 }; $offset++; $branchOffsets = @($offset + $d) }
-            0x30 { if ($offset -ge $bytes.Length) { throw 'Malformed short branch.' }; $name = 'bgt'; $d = [int]$bytes[$offset]; if ($d -ge 128) { $d -= 256 }; $offset++; $branchOffsets = @($offset + $d) }
-            0x31 { if ($offset -ge $bytes.Length) { throw 'Malformed short branch.' }; $name = 'ble'; $d = [int]$bytes[$offset]; if ($d -ge 128) { $d -= 256 }; $offset++; $branchOffsets = @($offset + $d) }
-            0x32 { if ($offset -ge $bytes.Length) { throw 'Malformed short branch.' }; $name = 'blt'; $d = [int]$bytes[$offset]; if ($d -ge 128) { $d -= 256 }; $offset++; $branchOffsets = @($offset + $d) }
-            0x33 { if ($offset -ge $bytes.Length) { throw 'Malformed short branch.' }; $name = 'bne'; $d = [int]$bytes[$offset]; if ($d -ge 128) { $d -= 256 }; $offset++; $branchOffsets = @($offset + $d) }
-            0x34 { if ($offset -ge $bytes.Length) { throw 'Malformed short branch.' }; $name = 'bge.un'; $d = [int]$bytes[$offset]; if ($d -ge 128) { $d -= 256 }; $offset++; $branchOffsets = @($offset + $d) }
-            0x35 { if ($offset -ge $bytes.Length) { throw 'Malformed short branch.' }; $name = 'bgt.un'; $d = [int]$bytes[$offset]; if ($d -ge 128) { $d -= 256 }; $offset++; $branchOffsets = @($offset + $d) }
-            0x36 { if ($offset -ge $bytes.Length) { throw 'Malformed short branch.' }; $name = 'ble.un'; $d = [int]$bytes[$offset]; if ($d -ge 128) { $d -= 256 }; $offset++; $branchOffsets = @($offset + $d) }
-            0x37 { if ($offset -ge $bytes.Length) { throw 'Malformed short branch.' }; $name = 'blt.un'; $d = [int]$bytes[$offset]; if ($d -ge 128) { $d -= 256 }; $offset++; $branchOffsets = @($offset + $d) }
-            0x38 { if (($offset + 4) -gt $bytes.Length) { throw 'Malformed long branch.' }; $name = 'br'; $d = [BitConverter]::ToInt32($bytes, $offset); $offset += 4; $branchOffsets = @($offset + $d) }
-            0x39 { if (($offset + 4) -gt $bytes.Length) { throw 'Malformed long branch.' }; $name = 'brfalse'; $d = [BitConverter]::ToInt32($bytes, $offset); $offset += 4; $branchOffsets = @($offset + $d) }
-            0x3a { if (($offset + 4) -gt $bytes.Length) { throw 'Malformed long branch.' }; $name = 'brtrue'; $d = [BitConverter]::ToInt32($bytes, $offset); $offset += 4; $branchOffsets = @($offset + $d) }
-            0x3b { if (($offset + 4) -gt $bytes.Length) { throw 'Malformed long branch.' }; $name = 'beq'; $d = [BitConverter]::ToInt32($bytes, $offset); $offset += 4; $branchOffsets = @($offset + $d) }
-            0x3c { if (($offset + 4) -gt $bytes.Length) { throw 'Malformed long branch.' }; $name = 'bge'; $d = [BitConverter]::ToInt32($bytes, $offset); $offset += 4; $branchOffsets = @($offset + $d) }
-            0x3d { if (($offset + 4) -gt $bytes.Length) { throw 'Malformed long branch.' }; $name = 'bgt'; $d = [BitConverter]::ToInt32($bytes, $offset); $offset += 4; $branchOffsets = @($offset + $d) }
-            0x3e { if (($offset + 4) -gt $bytes.Length) { throw 'Malformed long branch.' }; $name = 'ble'; $d = [BitConverter]::ToInt32($bytes, $offset); $offset += 4; $branchOffsets = @($offset + $d) }
-            0x3f { if (($offset + 4) -gt $bytes.Length) { throw 'Malformed long branch.' }; $name = 'blt'; $d = [BitConverter]::ToInt32($bytes, $offset); $offset += 4; $branchOffsets = @($offset + $d) }
-            0x40 { if (($offset + 4) -gt $bytes.Length) { throw 'Malformed long branch.' }; $name = 'bne'; $d = [BitConverter]::ToInt32($bytes, $offset); $offset += 4; $branchOffsets = @($offset + $d) }
-            0x41 { if (($offset + 4) -gt $bytes.Length) { throw 'Malformed long branch.' }; $name = 'bge.un'; $d = [BitConverter]::ToInt32($bytes, $offset); $offset += 4; $branchOffsets = @($offset + $d) }
-            0x42 { if (($offset + 4) -gt $bytes.Length) { throw 'Malformed long branch.' }; $name = 'bgt.un'; $d = [BitConverter]::ToInt32($bytes, $offset); $offset += 4; $branchOffsets = @($offset + $d) }
-            0x43 { if (($offset + 4) -gt $bytes.Length) { throw 'Malformed long branch.' }; $name = 'ble.un'; $d = [BitConverter]::ToInt32($bytes, $offset); $offset += 4; $branchOffsets = @($offset + $d) }
-            0x44 { if (($offset + 4) -gt $bytes.Length) { throw 'Malformed long branch.' }; $name = 'blt.un'; $d = [BitConverter]::ToInt32($bytes, $offset); $offset += 4; $branchOffsets = @($offset + $d) }
-            0x45 {
-                if (($offset + 4) -gt $bytes.Length) { throw 'Malformed IL switch.' }
-                $count = [BitConverter]::ToInt32($bytes, $offset); $offset += 4
-                if ($count -lt 0 -or ($offset + 4L * $count) -gt $bytes.Length) { throw 'Malformed IL switch table.' }
-                $tableBase = $offset + 4 * $count
-                $name = 'switch'; $branchOffsets = New-Object 'System.Collections.Generic.List[int]'
-                for ($j = 0; $j -lt $count; $j++) { $branchOffsets.Add($tableBase + [BitConverter]::ToInt32($bytes, $offset + 4 * $j)) }
-                $branchOffsets = $branchOffsets.ToArray(); $offset = $tableBase
-            }
-            0x58 { $name = 'add' }
-            0x59 { $name = 'sub' }
-            0x5a { $name = 'mul' }
-            0x5b { $name = 'div' }
-            0x5d { $name = 'rem' }
-            0x5f { $name = 'and' }
-            0x60 { $name = 'or' }
-            0x61 { $name = 'xor' }
-            0x62 { $name = 'shl' }
-            0x63 { $name = 'shr' }
-            0x65 { $name = 'neg' }
-            0x66 { $name = 'not' }
-            0x72 {
-                if (($offset + 4) -gt $bytes.Length) { throw 'Malformed IL string token.' }
-                $token = [BitConverter]::ToInt32($bytes, $offset); $offset += 4
-                $literal = $currentMethod.Module.ResolveString($token)
-                $argument = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($literal))
-                $name = 'ldstr'
-            }
-            0x8c {
-                if (($offset + 4) -gt $bytes.Length) { throw 'Malformed box token.' }
-                $typeToken = [BitConverter]::ToInt32($bytes, $offset); $offset += 4
-                $boxedType = $currentMethod.Module.ResolveType($typeToken)
-                if ($boxedType.FullName -notin @('System.Int32','System.Boolean')) { throw ('Unsupported boxed value type: {0}.' -f $boxedType.FullName) }
-                $name = 'box'
-            }
-            0x8e { $name = 'ldlen' }
-            0x9a { $name = 'ldelem.ref' }
-            0x69 { $name = 'conv.i4' }
-            0x6a { $name = 'conv.i8' }
-            0xfe01 { $name = 'ceq' }
-            0xfe02 { $name = 'cgt' }
-            0xfe04 { $name = 'clt' }
-            0xfe0c { if (($offset + 2) -gt $bytes.Length) { throw 'Malformed ldloc.' }; $name = 'ldloc'; $argument = [BitConverter]::ToUInt16($bytes, $offset); $offset += 2 }
-            0xfe0e { if (($offset + 2) -gt $bytes.Length) { throw 'Malformed stloc.' }; $name = 'stloc'; $argument = [BitConverter]::ToUInt16($bytes, $offset); $offset += 2 }
-            0xfe09 { if (($offset + 2) -gt $bytes.Length) { throw 'Malformed ldarg.' }; $name = 'ldarg'; $argument = [BitConverter]::ToUInt16($bytes, $offset); $offset += 2 }
-            default {
-                if ($op -ge 0x16 -and $op -le 0x1e) { $name = 'ldc.i4'; $argument = $op - 0x16 }
-                else { throw ('Unsupported IL opcode 0x{0:X4} at offset 0x{1:X}.' -f $op, $start) }
-            }
-        }
-        if (-not $name) { throw ('Could not decode IL at offset 0x{0:X}.' -f $start) }
-        $decoded.Add([pscustomobject]@{ Offset = $start; Op = $name; Arg = $argument; BranchOffsets = @($branchOffsets) })
-    }
-
-    $offsetToIndex = @{}
-    for ($i = 0; $i -lt $decoded.Count; $i++) { $offsetToIndex[[string]$decoded[$i].Offset] = $i }
-    $records = New-Object 'System.Collections.Generic.List[object]'
-    foreach ($instruction in $decoded) {
-        $targets = @()
-        foreach ($branchOffset in $instruction.BranchOffsets) {
-            if (-not $offsetToIndex.ContainsKey([string]$branchOffset)) { throw ('Invalid IL branch target 0x{0:X}.' -f $branchOffset) }
-            $targets += [int]$offsetToIndex[[string]$branchOffset]
-        }
-        $records.Add([ordered]@{ Op = $instruction.Op; Arg = $instruction.Arg; Targets = $targets })
-    }
-    $returnKind = switch ($currentMethod.ReturnType.FullName) {
-        'System.Int32' { 'Int32' }
-        'System.Int64' { 'Int64' }
-        'System.String' { 'String' }
-        'System.Boolean' { 'Boolean' }
-        default { 'Void' }
-    }
-    $methodRecord = [ordered]@{
-        Instructions = $records.ToArray()
-        LocalKinds = $localKinds.ToArray()
-        ParameterKinds = $parameterKinds.ToArray()
-        ReturnKind = $returnKind
-    }
-    while ($methodRecords.Count -le $methodId) { $methodRecords.Add($null) }
-    $methodRecords[$methodId] = $methodRecord
-    }
-    $vmData = [ordered]@{ Methods = $methodRecords.ToArray() }
-    $json = ConvertTo-Json -InputObject $vmData -Depth 8 -Compress
-    $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))
-
-    $scriptText = @'
-# PowerShell IL interpreter generated from a whitelisted managed entry point.
-# It interprets embedded IL and never starts or loads the source EXE.
-$script:__IlVm = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__VM_DATA__')) | ConvertFrom-Json
-$script:__IlArgs = @($args)
-$script:__IlStack = New-Object 'System.Collections.Generic.List[object]'
-$script:__IlFrames = New-Object 'System.Collections.Generic.List[object]'
-function Push-IlVmValue([string]$Kind, $Value) { $script:__IlStack.Add([pscustomobject]@{ Kind = $Kind; Value = $Value }) }
-function Pop-IlVmValue {
-    if ($script:__IlStack.Count -eq 0) { throw 'IL evaluation stack underflow.' }
-    $value = $script:__IlStack[$script:__IlStack.Count - 1]
-    $script:__IlStack.RemoveAt($script:__IlStack.Count - 1)
-    return $value
-}
-function New-IlVmFrame([int]$MethodId, [object[]]$Arguments) {
-    $method = $script:__IlVm.Methods[$MethodId]
-    $kinds = @($method.LocalKinds)
-    $locals = New-Object object[] $kinds.Count
-    for ($i = 0; $i -lt $kinds.Count; $i++) {
-        if ($kinds[$i] -eq 'Int32') { $locals[$i] = [pscustomobject]@{ Kind = 'Int32'; Value = 0 } }
-        elseif ($kinds[$i] -eq 'Int64') { $locals[$i] = [pscustomobject]@{ Kind = 'Int64'; Value = [long]0 } }
-        elseif ($kinds[$i] -eq 'String') { $locals[$i] = [pscustomobject]@{ Kind = 'String'; Value = $null } }
-        elseif ($kinds[$i] -eq 'Boolean') { $locals[$i] = [pscustomobject]@{ Kind = 'Boolean'; Value = $false } }
-    }
-    return [pscustomobject]@{ MethodId = $MethodId; Ip = 0; Arguments = $Arguments; Locals = $locals }
-}
-function Convert-IlVmInt32([long]$Value) { return [BitConverter]::ToInt32([BitConverter]::GetBytes($Value), 0) }
-function Convert-IlVmInt64([System.Numerics.BigInteger]$Value) {
-    $raw = $Value.ToByteArray()
-    $bytes = New-Object byte[] 8
-    $fill = if ($Value.Sign -lt 0) { [byte]255 } else { [byte]0 }
-    for ($i = 0; $i -lt 8; $i++) { $bytes[$i] = $fill }
-    [Array]::Copy($raw, 0, $bytes, 0, [Math]::Min(8, $raw.Length))
-    return [BitConverter]::ToInt64($bytes, 0)
-}
-$entryMethod = $script:__IlVm.Methods[0]
-$entryArgs = New-Object object[] (@($entryMethod.ParameterKinds).Count)
-if ($entryArgs.Length -eq 1) { $entryArgs[0] = [pscustomobject]@{ Kind = 'StringArray'; Value = $script:__IlArgs } }
-$script:__IlFrames.Add((New-IlVmFrame -MethodId 0 -Arguments $entryArgs))
-$script:__IlDone = $false
-$script:__IlExitCode = 0
-$script:__IlSteps = 0
-while (-not $script:__IlDone) {
-    $script:__IlSteps++
-    if ($script:__IlSteps -gt 1000000) { throw 'IL execution exceeded one million instructions.' }
-    if ($script:__IlFrames.Count -eq 0) { throw 'IL call stack is empty.' }
-    $frame = $script:__IlFrames[$script:__IlFrames.Count - 1]
-    $method = $script:__IlVm.Methods[$frame.MethodId]
-    if ($frame.Ip -ge $method.Instructions.Count) { throw 'IL method reached the end without ret.' }
-    $instruction = $method.Instructions[$frame.Ip]
-    $frame.Ip++
-    switch ($instruction.Op) {
-        'nop' {}
-        'ldarg' { $script:__IlStack.Add($frame.Arguments[[int]$instruction.Arg]) }
-        'ldnull' { Push-IlVmValue 'Object' $null }
-        'ldstr' { Push-IlVmValue 'String' ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([string]$instruction.Arg))) }
-        'ldc.i4' { Push-IlVmValue 'Int32' ([int]$instruction.Arg) }
-        'ldc.i8' { Push-IlVmValue 'Int64' ([long]$instruction.Arg) }
-        'ldloc.0' { $script:__IlStack.Add($frame.Locals[0]) }
-        'ldloc.1' { $script:__IlStack.Add($frame.Locals[1]) }
-        'ldloc.2' { $script:__IlStack.Add($frame.Locals[2]) }
-        'ldloc.3' { $script:__IlStack.Add($frame.Locals[3]) }
-        'ldloc' { $script:__IlStack.Add($frame.Locals[[int]$instruction.Arg]) }
-        'stloc.0' { $frame.Locals[0] = Pop-IlVmValue }
-        'stloc.1' { $frame.Locals[1] = Pop-IlVmValue }
-        'stloc.2' { $frame.Locals[2] = Pop-IlVmValue }
-        'stloc.3' { $frame.Locals[3] = Pop-IlVmValue }
-        'stloc' { $frame.Locals[[int]$instruction.Arg] = Pop-IlVmValue }
-        'dup' { if ($script:__IlStack.Count -eq 0) { throw 'IL evaluation stack underflow.' }; $script:__IlStack.Add($script:__IlStack[$script:__IlStack.Count - 1]) }
-        'pop' { [void](Pop-IlVmValue) }
-        'box' {}
-        'ldlen' { $value = Pop-IlVmValue; if ($value.Kind -ne 'StringArray') { throw 'Unsupported ldlen type.' }; Push-IlVmValue 'Int32' $value.Value.Length }
-        'ldelem.ref' { $index = Pop-IlVmValue; $array = Pop-IlVmValue; if ($array.Kind -ne 'StringArray' -or $index.Kind -ne 'Int32') { throw 'Unsupported ldelem.ref types.' }; if ($index.Value -lt 0 -or $index.Value -ge $array.Value.Length) { throw (New-Object System.IndexOutOfRangeException) }; Push-IlVmValue 'String' ([string]$array.Value[$index.Value]) }
-        'conv.i4' { $a = Pop-IlVmValue; if ($a.Kind -eq 'Int64') { Push-IlVmValue 'Int32' (Convert-IlVmInt32 ([long]$a.Value)) } else { $script:__IlStack.Add($a) } }
-        'conv.i8' { $a = Pop-IlVmValue; if ($a.Kind -eq 'Int32') { Push-IlVmValue 'Int64' ([long]$a.Value) } else { $script:__IlStack.Add($a) } }
-        'add' { $b = Pop-IlVmValue; $a = Pop-IlVmValue; if ($a.Kind -eq 'Int64' -and $b.Kind -eq 'Int64') { Push-IlVmValue 'Int64' (Convert-IlVmInt64 ([System.Numerics.BigInteger]$a.Value + [System.Numerics.BigInteger]$b.Value)) } else { Push-IlVmValue 'Int32' (Convert-IlVmInt32 ([long]$a.Value + [long]$b.Value)) } }
-        'sub' { $b = Pop-IlVmValue; $a = Pop-IlVmValue; if ($a.Kind -eq 'Int64' -and $b.Kind -eq 'Int64') { Push-IlVmValue 'Int64' (Convert-IlVmInt64 ([System.Numerics.BigInteger]$a.Value - [System.Numerics.BigInteger]$b.Value)) } else { Push-IlVmValue 'Int32' (Convert-IlVmInt32 ([long]$a.Value - [long]$b.Value)) } }
-        'mul' { $b = Pop-IlVmValue; $a = Pop-IlVmValue; if ($a.Kind -eq 'Int64' -and $b.Kind -eq 'Int64') { Push-IlVmValue 'Int64' (Convert-IlVmInt64 ([System.Numerics.BigInteger]$a.Value * [System.Numerics.BigInteger]$b.Value)) } else { Push-IlVmValue 'Int32' (Convert-IlVmInt32 ([long]$a.Value * [long]$b.Value)) } }
-        'div' { $b = Pop-IlVmValue; $a = Pop-IlVmValue; if ($b.Value -eq 0) { throw 'Attempted to divide by zero.' }; if ($a.Kind -eq 'Int64' -and $b.Kind -eq 'Int64') { if ($a.Value -eq [long]::MinValue -and $b.Value -eq -1) { throw 'Int64 division overflow.' }; Push-IlVmValue 'Int64' (Convert-IlVmInt64 ([System.Numerics.BigInteger]::Divide([System.Numerics.BigInteger]$a.Value, [System.Numerics.BigInteger]$b.Value))) } else { Push-IlVmValue 'Int32' ([int][Math]::Truncate([double]$a.Value / [double]$b.Value)) } }
-        'rem' { $b = Pop-IlVmValue; $a = Pop-IlVmValue; if ($b.Value -eq 0) { throw 'Attempted to calculate a remainder by zero.' }; if ($a.Kind -eq 'Int64' -and $b.Kind -eq 'Int64') { Push-IlVmValue 'Int64' (Convert-IlVmInt64 ([System.Numerics.BigInteger]$a.Value % [System.Numerics.BigInteger]$b.Value)) } else { Push-IlVmValue 'Int32' ([int]$a.Value % [int]$b.Value) } }
-        'and' { $b = Pop-IlVmValue; $a = Pop-IlVmValue; if ($a.Kind -eq 'Int64') { Push-IlVmValue 'Int64' ([long]$a.Value -band [long]$b.Value) } else { Push-IlVmValue 'Int32' ([int]$a.Value -band [int]$b.Value) } }
-        'or' { $b = Pop-IlVmValue; $a = Pop-IlVmValue; if ($a.Kind -eq 'Int64') { Push-IlVmValue 'Int64' ([long]$a.Value -bor [long]$b.Value) } else { Push-IlVmValue 'Int32' ([int]$a.Value -bor [int]$b.Value) } }
-        'xor' { $b = Pop-IlVmValue; $a = Pop-IlVmValue; if ($a.Kind -eq 'Int64') { Push-IlVmValue 'Int64' ([long]$a.Value -bxor [long]$b.Value) } else { Push-IlVmValue 'Int32' ([int]$a.Value -bxor [int]$b.Value) } }
-        'shl' { $b = Pop-IlVmValue; $a = Pop-IlVmValue; if ($a.Kind -eq 'Int64') { Push-IlVmValue 'Int64' (Convert-IlVmInt64 ([System.Numerics.BigInteger]$a.Value -shl ([int]$b.Value -band 0x3f))) } else { Push-IlVmValue 'Int32' ([int]$a.Value -shl ([int]$b.Value -band 0x1f)) } }
-        'shr' { $b = Pop-IlVmValue; $a = Pop-IlVmValue; if ($a.Kind -eq 'Int64') { Push-IlVmValue 'Int64' ([long]$a.Value -shr ([int]$b.Value -band 0x3f)) } else { Push-IlVmValue 'Int32' ([int]$a.Value -shr ([int]$b.Value -band 0x1f)) } }
-        'neg' { $a = Pop-IlVmValue; if ($a.Kind -eq 'Int64') { Push-IlVmValue 'Int64' (Convert-IlVmInt64 (-[System.Numerics.BigInteger]$a.Value)) } else { Push-IlVmValue 'Int32' (Convert-IlVmInt32 (-[long]$a.Value)) } }
-        'not' { $a = Pop-IlVmValue; if ($a.Kind -eq 'Int64') { Push-IlVmValue 'Int64' (-bnot [long]$a.Value) } else { Push-IlVmValue 'Int32' (-bnot [int]$a.Value) } }
-        'ceq' { $b = Pop-IlVmValue; $a = Pop-IlVmValue; $eq = if ($a.Kind -eq 'String') { [string]::Equals([string]$a.Value, [string]$b.Value, [StringComparison]::Ordinal) } else { $a.Value -eq $b.Value }; Push-IlVmValue 'Boolean' $eq }
-        'cgt' { $b = Pop-IlVmValue; $a = Pop-IlVmValue; Push-IlVmValue 'Boolean' ([long]$a.Value -gt [long]$b.Value) }
-        'clt' { $b = Pop-IlVmValue; $a = Pop-IlVmValue; Push-IlVmValue 'Boolean' ([long]$a.Value -lt [long]$b.Value) }
-        'br' { $frame.Ip = [int]$instruction.Targets[0] }
-        'brtrue' { $a = Pop-IlVmValue; $truth = if ($a.Kind -eq 'Boolean') { [bool]$a.Value } elseif ($a.Kind -eq 'StringArray') { $true } elseif ($a.Kind -eq 'String') { $null -ne $a.Value } else { [long]$a.Value -ne 0 }; if ($truth) { $frame.Ip = [int]$instruction.Targets[0] } }
-        'brfalse' { $a = Pop-IlVmValue; $truth = if ($a.Kind -eq 'Boolean') { [bool]$a.Value } elseif ($a.Kind -eq 'StringArray') { $true } elseif ($a.Kind -eq 'String') { $null -ne $a.Value } else { [long]$a.Value -ne 0 }; if (-not $truth) { $frame.Ip = [int]$instruction.Targets[0] } }
-        'beq' { $b = Pop-IlVmValue; $a = Pop-IlVmValue; $eq = if ($a.Kind -eq 'String') { [string]::Equals([string]$a.Value, [string]$b.Value, [StringComparison]::Ordinal) } else { $a.Value -eq $b.Value }; if ($eq) { $frame.Ip = [int]$instruction.Targets[0] } }
-        'bne' { $b = Pop-IlVmValue; $a = Pop-IlVmValue; $eq = if ($a.Kind -eq 'String') { [string]::Equals([string]$a.Value, [string]$b.Value, [StringComparison]::Ordinal) } else { $a.Value -eq $b.Value }; if (-not $eq) { $frame.Ip = [int]$instruction.Targets[0] } }
-        'bge' { $b = Pop-IlVmValue; $a = Pop-IlVmValue; if ([long]$a.Value -ge [long]$b.Value) { $frame.Ip = [int]$instruction.Targets[0] } }
-        'bgt' { $b = Pop-IlVmValue; $a = Pop-IlVmValue; if ([long]$a.Value -gt [long]$b.Value) { $frame.Ip = [int]$instruction.Targets[0] } }
-        'ble' { $b = Pop-IlVmValue; $a = Pop-IlVmValue; if ([long]$a.Value -le [long]$b.Value) { $frame.Ip = [int]$instruction.Targets[0] } }
-        'blt' { $b = Pop-IlVmValue; $a = Pop-IlVmValue; if ([long]$a.Value -lt [long]$b.Value) { $frame.Ip = [int]$instruction.Targets[0] } }
-        'bge.un' { $b = Pop-IlVmValue; $a = Pop-IlVmValue; if ([BitConverter]::ToUInt64([BitConverter]::GetBytes([long]$a.Value),0) -ge [BitConverter]::ToUInt64([BitConverter]::GetBytes([long]$b.Value),0)) { $frame.Ip = [int]$instruction.Targets[0] } }
-        'bgt.un' { $b = Pop-IlVmValue; $a = Pop-IlVmValue; if ([BitConverter]::ToUInt64([BitConverter]::GetBytes([long]$a.Value),0) -gt [BitConverter]::ToUInt64([BitConverter]::GetBytes([long]$b.Value),0)) { $frame.Ip = [int]$instruction.Targets[0] } }
-        'ble.un' { $b = Pop-IlVmValue; $a = Pop-IlVmValue; if ([BitConverter]::ToUInt64([BitConverter]::GetBytes([long]$a.Value),0) -le [BitConverter]::ToUInt64([BitConverter]::GetBytes([long]$b.Value),0)) { $frame.Ip = [int]$instruction.Targets[0] } }
-        'blt.un' { $b = Pop-IlVmValue; $a = Pop-IlVmValue; if ([BitConverter]::ToUInt64([BitConverter]::GetBytes([long]$a.Value),0) -lt [BitConverter]::ToUInt64([BitConverter]::GetBytes([long]$b.Value),0)) { $frame.Ip = [int]$instruction.Targets[0] } }
-        'switch' { $a = Pop-IlVmValue; if ($a.Value -ge 0 -and $a.Value -lt $instruction.Targets.Count) { $frame.Ip = [int]$instruction.Targets[[int]$a.Value] } }
-        'call.internal' {
-            if ($script:__IlFrames.Count -ge 256) { throw 'IL call depth exceeded 256 frames.' }
-            $targetId = [int]$instruction.Arg
-            $targetMethod = $script:__IlVm.Methods[$targetId]
-            $parameterKinds = @($targetMethod.ParameterKinds)
-            $callArguments = New-Object object[] $parameterKinds.Count
-            for ($argumentIndex = $parameterKinds.Count - 1; $argumentIndex -ge 0; $argumentIndex--) {
-                $callArguments[$argumentIndex] = Pop-IlVmValue
-                if ($callArguments[$argumentIndex].Kind -ne $parameterKinds[$argumentIndex]) { throw 'Internal call argument type mismatch.' }
-            }
-            $script:__IlFrames.Add((New-IlVmFrame -MethodId $targetId -Arguments $callArguments))
-        }
-        'call.readline' { Push-IlVmValue 'String' ([Console]::ReadLine()) }
-        'call.concat2' { $b = Pop-IlVmValue; $a = Pop-IlVmValue; Push-IlVmValue 'String' ([string]$a.Value + [string]$b.Value) }
-        'call.string.format1' { $a = Pop-IlVmValue; $format = Pop-IlVmValue; Push-IlVmValue 'String' ([string]::Format([string]$format.Value, [object]$a.Value)) }
-        'call.string.format2' { $b = Pop-IlVmValue; $a = Pop-IlVmValue; $format = Pop-IlVmValue; Push-IlVmValue 'String' ([string]::Format([string]$format.Value, [object]$a.Value, [object]$b.Value)) }
-        'call.int32.parse' { $a = Pop-IlVmValue; Push-IlVmValue 'Int32' ([int]::Parse([string]$a.Value)) }
-        'call.int64.parse' { $a = Pop-IlVmValue; Push-IlVmValue 'Int64' ([long]::Parse([string]$a.Value)) }
-        'call.string.length' { $a = Pop-IlVmValue; Push-IlVmValue 'Int32' ([string]$a.Value).Length }
-        'call.string.upper' { $a = Pop-IlVmValue; Push-IlVmValue 'String' ([string]$a.Value).ToUpperInvariant() }
-        'call.string.lower' { $a = Pop-IlVmValue; Push-IlVmValue 'String' ([string]$a.Value).ToLowerInvariant() }
-        'call.string.equals' { $b = Pop-IlVmValue; $a = Pop-IlVmValue; Push-IlVmValue 'Boolean' ([string]::Equals([string]$a.Value, [string]$b.Value, [StringComparison]::Ordinal)) }
-        'call.writeline.empty' { [Console]::WriteLine() }
-        'call.writeline' { $a = Pop-IlVmValue; [Console]::WriteLine($a.Value) }
-        'call.writeline.format1' { $a = Pop-IlVmValue; $format = Pop-IlVmValue; [Console]::WriteLine([string]$format.Value, [object]$a.Value) }
-        'call.writeline.format2' { $b = Pop-IlVmValue; $a = Pop-IlVmValue; $format = Pop-IlVmValue; [Console]::WriteLine([string]$format.Value, [object]$a.Value, [object]$b.Value) }
-        'ret' {
-            $returnKind = $script:__IlVm.Methods[$frame.MethodId].ReturnKind
-            $returnValue = $null
-            if ($returnKind -ne 'Void') {
-                $returnValue = Pop-IlVmValue
-                if ($returnValue.Kind -ne $returnKind) { throw 'Invalid managed method return value.' }
-            }
-            if ($script:__IlFrames.Count -eq 1) {
-                if ($returnKind -eq 'Int32') { $script:__IlExitCode = [int]$returnValue.Value }
-                $script:__IlDone = $true
-            } else {
-                $script:__IlFrames.RemoveAt($script:__IlFrames.Count - 1)
-                if ($returnKind -ne 'Void') { $script:__IlStack.Add($returnValue) }
-            }
-        }
-        default { throw ("Unsupported translated IL operation: {0}" -f $instruction.Op) }
-    }
-}
-if ($script:__IlVm.Methods[0].ReturnKind -eq 'Int32') { exit $script:__IlExitCode }
-'@
-    return $scriptText.Replace('__VM_DATA__', $encoded)
 }
 
 if (-not $Path -or $Path.Count -eq 0) {
@@ -1654,21 +3346,14 @@ foreach ($inputPath in $Path) {
         $translationSucceeded = $false
         $translationDetails = 'No translation was attempted for this file type.'
         $translatedCommands = @()
-        $translatedVmScript = $null
         if ($pe.Kind -eq '.NET managed PE') {
             try {
                 $translatedCommands = @(Convert-SimpleManagedEntryPoint -AssemblyPath $resolved)
                 $translationSucceeded = $true
-            $translationDetails = 'Translated supported IL to PowerShell statements: constants, locals, Int32.Parse and Int32 operations, Int64.Parse and unchecked Int64 arithmetic, bitwise operations, signed and unsigned shifts, comparisons, Math.Abs/Min/Max, forward runtime branches over Int32, Int64, Boolean, or String values, constant-driven branches and bounded loops, constant and runtime Main(string[] args) indexing, String.Concat and string equality, String.Contains/StartsWith/EndsWith/Replace/IndexOf/LastIndexOf/Substring/Split(char[] and StringSplitOptions), String.IsNullOrEmpty, String.IsNullOrWhiteSpace, String.Length, String.ToUpperInvariant/ToLowerInvariant/Trim/TrimStart/TrimEnd including character lists, Console.ReadLine, Console.Write/WriteLine including one- and two-argument formatting, and Int32 Main exit codes.'
+            $translationDetails = 'Translated supported IL to PowerShell statements: constants, locals including Single and Double scalars and arrays, Char, Char[], String[], Object[], Int32[], Int64[], Boolean[], Byte[], Int16[], UInt16[], and StringComparison, Single.Parse/Double.Parse/UInt16.Parse, floating-point arithmetic and conversions, Int32.Parse and Int32 operations, Int64.Parse and unchecked Int64 arithmetic, bitwise operations, signed and unsigned shifts, comparisons, Math.Abs/Min/Max, Math.Sqrt/Pow/Round/Floor/Ceiling/Truncate/Sin/Cos/Tan/Asin/Acos/Atan/Atan2/Exp/Log/Log10/Sinh/Cosh/Tanh for Double in Main and inlined helpers, forward runtime branches over Int32, Int64, Single, Double, Boolean, or String values, constant-driven bounded loops and runtime while/do-while/for/foreach loops over supported arrays, constant and runtime Main(string[] args) indexing, String.Chars/ToCharArray, String.Concat for string arrays and two-to-four string arguments, String.Join(string, string[]), String.Compare/CompareOrdinal and String.Equals with StringComparison options, String.Format with one to three primitive values or an Object[] argument, and string equality, String.Contains/StartsWith/EndsWith/Replace/IndexOf/LastIndexOf/Substring/Split(char[] and StringSplitOptions), String.IsNullOrEmpty, String.IsNullOrWhiteSpace, String.Length, String.ToUpperInvariant/ToLowerInvariant/Trim/TrimStart/TrimEnd including character lists, Console.ReadLine, Console.Write/WriteLine including Char, Single, Double, UInt16, and one- and two-argument formatting, inlined static helpers using supported primitive including Single, Double, and UInt16, String[], Object[], Int32[], Int64[], Boolean[], Byte[], Int16[], UInt16[], Char[], StringComparison, Single[], and Double[] arguments, array allocation/length/indexing including Single[] and Double[], arithmetic, comparisons, forward conditional branches, switch dispatch, branch-specific helper side effects and return values, Math.Abs/Min/Max, String.Concat/Join/Split and selected instance String methods, Console.Write/WriteLine, and Int32 Main exit codes.'
             } catch {
                 $directTranslationError = $_.Exception.Message
-                try {
-                    $translatedVmScript = Convert-ManagedEntryPointVm -AssemblyPath $resolved
-                    $translationSucceeded = $true
-                    $translationDetails = 'Translated supported managed IL to a self-contained PowerShell interpreter; the input EXE is not included or started.'
-                } catch {
-                    $translationDetails = ('Direct translation: {0} Interpreter: {1}' -f $directTranslationError, $_.Exception.Message)
-                }
+                $translationDetails = ('Direct PowerShell translation unavailable: {0}. The source EXE was not started.' -f $directTranslationError)
             }
         }
 
@@ -1691,11 +3376,8 @@ foreach ($inputPath in $Path) {
         $json = $data | ConvertTo-Json -Compress
         $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))
         if ($translationSucceeded) {
-            if ($translatedVmScript) {
-                $generated = $translatedVmScript
-            } else {
-                $translatedBody = $translatedCommands -join [Environment]::NewLine
-                $generated = @'
+            $translatedBody = $translatedCommands -join [Environment]::NewLine
+            $generated = @'
 # Statically translated PowerShell for a supported managed .NET entry point.
 # This file does not start or load the source EXE.
 $script:TranslatedArguments = @($args)
@@ -1705,6 +3387,156 @@ function Get-TranslatedArgument {
         throw (New-Object System.IndexOutOfRangeException)
     }
     return $script:TranslatedArguments[$Index]
+}
+function Get-TranslatedStringCharacter {
+    param([string] $Value, [int] $Index)
+    if ($Index -lt 0 -or $Index -ge $Value.Length) {
+        throw (New-Object System.IndexOutOfRangeException)
+    }
+    return [int][char]$Value[$Index]
+}
+function Get-TranslatedStringArrayLength {
+    param([string[]] $Array)
+    if ($null -eq $Array) { throw (New-Object System.NullReferenceException) }
+    return $Array.Length
+}
+function Get-TranslatedStringArrayItem {
+    param([string[]] $Array, [int] $Index)
+    if ($null -eq $Array) { throw (New-Object System.NullReferenceException) }
+    if ($Index -lt 0 -or $Index -ge $Array.Length) { throw (New-Object System.IndexOutOfRangeException) }
+    return $Array[$Index]
+}
+function Set-TranslatedStringArrayItem {
+    param([string[]] $Array, [int] $Index, [AllowNull()][string] $Value)
+    if ($null -eq $Array) { throw (New-Object System.NullReferenceException) }
+    if ($Index -lt 0 -or $Index -ge $Array.Length) { throw (New-Object System.IndexOutOfRangeException) }
+    [void]($Array[$Index] = $Value)
+}
+function Get-TranslatedCharArrayItem {
+    param([char[]] $Array, [int] $Index)
+    if ($null -eq $Array) { throw (New-Object System.NullReferenceException) }
+    if ($Index -lt 0 -or $Index -ge $Array.Length) { throw (New-Object System.IndexOutOfRangeException) }
+    return [int][char]$Array[$Index]
+}
+function Get-TranslatedObjectArrayItem {
+    param([object[]] $Array, [int] $Index)
+    if ($null -eq $Array) { throw (New-Object System.NullReferenceException) }
+    if ($Index -lt 0 -or $Index -ge $Array.Length) { throw (New-Object System.IndexOutOfRangeException) }
+    return ,$Array[$Index]
+}
+function Set-TranslatedObjectArrayItem {
+    param([object[]] $Array, [int] $Index, [object] $Value)
+    if ($null -eq $Array) { throw (New-Object System.NullReferenceException) }
+    if ($Index -lt 0 -or $Index -ge $Array.Length) { throw (New-Object System.IndexOutOfRangeException) }
+    [void]($Array[$Index] = $Value)
+}
+function Get-TranslatedInt32ArrayItem {
+    param([int[]] $Array, [int] $Index)
+    if ($null -eq $Array) { throw (New-Object System.NullReferenceException) }
+    if ($Index -lt 0 -or $Index -ge $Array.Length) { throw (New-Object System.IndexOutOfRangeException) }
+    return [int]$Array[$Index]
+}
+function Set-TranslatedInt32ArrayItem {
+    param([int[]] $Array, [int] $Index, [int] $Value)
+    if ($null -eq $Array) { throw (New-Object System.NullReferenceException) }
+    if ($Index -lt 0 -or $Index -ge $Array.Length) { throw (New-Object System.IndexOutOfRangeException) }
+    [void]($Array[$Index] = $Value)
+}
+function Get-TranslatedInt64ArrayItem {
+    param([long[]] $Array, [int] $Index)
+    if ($null -eq $Array) { throw (New-Object System.NullReferenceException) }
+    if ($Index -lt 0 -or $Index -ge $Array.Length) { throw (New-Object System.IndexOutOfRangeException) }
+    return [long]$Array[$Index]
+}
+function Set-TranslatedInt64ArrayItem {
+    param([long[]] $Array, [int] $Index, [long] $Value)
+    if ($null -eq $Array) { throw (New-Object System.NullReferenceException) }
+    if ($Index -lt 0 -or $Index -ge $Array.Length) { throw (New-Object System.IndexOutOfRangeException) }
+    [void]($Array[$Index] = $Value)
+}
+function Get-TranslatedBooleanArrayItem {
+    param([bool[]] $Array, [int] $Index)
+    if ($null -eq $Array) { throw (New-Object System.NullReferenceException) }
+    if ($Index -lt 0 -or $Index -ge $Array.Length) { throw (New-Object System.IndexOutOfRangeException) }
+    return [bool]$Array[$Index]
+}
+function Set-TranslatedBooleanArrayItem {
+    param([bool[]] $Array, [int] $Index, [bool] $Value)
+    if ($null -eq $Array) { throw (New-Object System.NullReferenceException) }
+    if ($Index -lt 0 -or $Index -ge $Array.Length) { throw (New-Object System.IndexOutOfRangeException) }
+    [void]($Array[$Index] = $Value)
+}
+function Get-TranslatedByteArrayItem {
+    param([byte[]] $Array, [int] $Index)
+    if ($null -eq $Array) { throw (New-Object System.NullReferenceException) }
+    if ($Index -lt 0 -or $Index -ge $Array.Length) { throw (New-Object System.IndexOutOfRangeException) }
+    return [int]$Array[$Index]
+}
+function Set-TranslatedByteArrayItem {
+    param([byte[]] $Array, [int] $Index, [byte] $Value)
+    if ($null -eq $Array) { throw (New-Object System.NullReferenceException) }
+    if ($Index -lt 0 -or $Index -ge $Array.Length) { throw (New-Object System.IndexOutOfRangeException) }
+    [void]($Array[$Index] = $Value)
+}
+function Convert-IlByte {
+    param([long] $Value)
+    return [byte]($Value -band 255)
+}
+function Get-TranslatedInt16ArrayItem {
+    param([int16[]] $Array, [int] $Index)
+    if ($null -eq $Array) { throw (New-Object System.NullReferenceException) }
+    if ($Index -lt 0 -or $Index -ge $Array.Length) { throw (New-Object System.IndexOutOfRangeException) }
+    return [int]$Array[$Index]
+}
+function Set-TranslatedInt16ArrayItem {
+    param([int16[]] $Array, [int] $Index, [int16] $Value)
+    if ($null -eq $Array) { throw (New-Object System.NullReferenceException) }
+    if ($Index -lt 0 -or $Index -ge $Array.Length) { throw (New-Object System.IndexOutOfRangeException) }
+    [void]($Array[$Index] = $Value)
+}
+function Get-TranslatedUInt16ArrayItem {
+    param([uint16[]] $Array, [int] $Index)
+    if ($null -eq $Array) { throw (New-Object System.NullReferenceException) }
+    if ($Index -lt 0 -or $Index -ge $Array.Length) { throw (New-Object System.IndexOutOfRangeException) }
+    return [int]$Array[$Index]
+}
+function Set-TranslatedUInt16ArrayItem {
+    param([uint16[]] $Array, [int] $Index, [uint16] $Value)
+    if ($null -eq $Array) { throw (New-Object System.NullReferenceException) }
+    if ($Index -lt 0 -or $Index -ge $Array.Length) { throw (New-Object System.IndexOutOfRangeException) }
+    [void]($Array[$Index] = $Value)
+}
+function Get-TranslatedSingleArrayItem {
+    param([single[]] $Array, [int] $Index)
+    if ($null -eq $Array) { throw (New-Object System.NullReferenceException) }
+    if ($Index -lt 0 -or $Index -ge $Array.Length) { throw (New-Object System.IndexOutOfRangeException) }
+    return [single]$Array[$Index]
+}
+function Set-TranslatedSingleArrayItem {
+    param([single[]] $Array, [int] $Index, [single] $Value)
+    if ($null -eq $Array) { throw (New-Object System.NullReferenceException) }
+    if ($Index -lt 0 -or $Index -ge $Array.Length) { throw (New-Object System.IndexOutOfRangeException) }
+    [void]($Array[$Index] = $Value)
+}
+function Get-TranslatedDoubleArrayItem {
+    param([double[]] $Array, [int] $Index)
+    if ($null -eq $Array) { throw (New-Object System.NullReferenceException) }
+    if ($Index -lt 0 -or $Index -ge $Array.Length) { throw (New-Object System.IndexOutOfRangeException) }
+    return [double]$Array[$Index]
+}
+function Set-TranslatedDoubleArrayItem {
+    param([double[]] $Array, [int] $Index, [double] $Value)
+    if ($null -eq $Array) { throw (New-Object System.NullReferenceException) }
+    if ($Index -lt 0 -or $Index -ge $Array.Length) { throw (New-Object System.IndexOutOfRangeException) }
+    [void]($Array[$Index] = $Value)
+}
+function Convert-IlInt16 {
+    param([long] $Value)
+    return [BitConverter]::ToInt16([BitConverter]::GetBytes([int]$Value), 0)
+}
+function Convert-IlUInt16 {
+    param([long] $Value)
+    return [uint16]($Value -band 65535)
 }
 function Convert-IlInt32 {
     param([long] $Value)
@@ -1747,8 +3579,7 @@ function Invoke-IlInt32Remainder {
 }
 __TRANSLATED_BODY__
 '@
-                $generated = $generated.Replace('__TRANSLATED_BODY__', $translatedBody)
-            }
+            $generated = $generated.Replace('__TRANSLATED_BODY__', $translatedBody)
         } else {
             $generated = @'
 [CmdletBinding()]
