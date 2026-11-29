@@ -1,0 +1,15 @@
+name: Test EXE to PS1
+
+on:
+  pull_request:
+  push:
+  workflow_dispatch:
+
+jobs:
+  windows-smoke-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test generated scripts
+        shell: powershell
+        run: .\tests\Test-ExeToPs1.ps1
