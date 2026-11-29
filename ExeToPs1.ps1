@@ -1,15 +1,15 @@
-# Static EXE inspection and limited managed-IL-to-PowerShell translator.
-# Never invokes the supplied EXE. Unsupported instructions are reported, not run.
 [CmdletBinding()]
 param(
     [Parameter(Position = 0, ValueFromRemainingArguments = $true)]
-    [string[]] $Path
+    [string[]] $Path,
+    [string] $BundleDirectory,
+    [switch] $StaticManagedTranslation
 )
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
-if ($PSVersionTable.PSEdition -and $PSVersionTable.PSEdition -ne 'Desktop') {
-    throw 'Managed IL conversion requires Windows PowerShell 5.1 (.NET Framework). Run ExeToPs1-DragDrop.bat or start powershell.exe, not pwsh.exe.'
+if ($StaticManagedTranslation -and $PSVersionTable.PSEdition -and $PSVersionTable.PSEdition -ne 'Desktop') {
+    throw 'Static managed IL translation requires Windows PowerShell 5.1 (.NET Framework). Run powershell.exe, not pwsh.exe.'
 }
 
 function Get-PrintableRuns {
@@ -1626,9 +1626,185 @@ if ($script:__IlVm.Methods[0].ReturnKind -eq 'Int32') { exit $script:__IlExitCod
     return $scriptText.Replace('__VM_DATA__', $encoded)
 }
 
+
+function ConvertTo-WindowsCommandLineArgument {
+    param([AllowEmptyString()][string] $Value)
+    if ($Value.Length -gt 0 -and $Value -notmatch '[\s"]') { return $Value }
+    $builder = New-Object System.Text.StringBuilder
+    [void]$builder.Append('"')
+    $backslashes = 0
+    foreach ($character in $Value.ToCharArray()) {
+        if ($character -eq [char]92) { $backslashes++; continue }
+        if ($character -eq [char]34) {
+            [void]$builder.Append(('\' * (2 * $backslashes + 1)))
+            [void]$builder.Append([char]34)
+        } else {
+            [void]$builder.Append(('\' * $backslashes))
+            [void]$builder.Append($character)
+        }
+        $backslashes = 0
+    }
+    [void]$builder.Append(('\' * (2 * $backslashes)))
+    [void]$builder.Append('"')
+    return $builder.ToString()
+}
+
+function New-EmbeddedExePackage {
+    param(
+        [Parameter(Mandatory = $true)][string] $ExePath,
+        [string] $BundleDirectory,
+        [Parameter(Mandatory = $true)][string] $OutputPath
+    )
+    Add-Type -AssemblyName System.IO.Compression
+    $exeFullPath = (Resolve-Path -LiteralPath $ExePath).Path
+    $exeHash = (Get-FileHash -LiteralPath $exeFullPath -Algorithm SHA256).Hash
+    $packageFiles = New-Object 'System.Collections.Generic.List[object]'
+    if ([string]::IsNullOrWhiteSpace($BundleDirectory)) {
+        $packageFiles.Add([pscustomobject]@{ Path = $exeFullPath; EntryName = [IO.Path]::GetFileName($exeFullPath) })
+        $entryPoint = [IO.Path]::GetFileName($exeFullPath)
+    } else {
+        $bundleRoot = (Resolve-Path -LiteralPath $BundleDirectory).Path
+        if (-not (Test-Path -LiteralPath $bundleRoot -PathType Container)) { throw 'BundleDirectory must be an existing folder.' }
+        $bundleRootFull = [IO.Path]::GetFullPath($bundleRoot).TrimEnd([char[]]@([char]92, [char]47))
+        $bundlePrefix = $bundleRootFull + [IO.Path]::DirectorySeparatorChar
+        $exeFullPath = [IO.Path]::GetFullPath($exeFullPath)
+        if (-not $exeFullPath.StartsWith($bundlePrefix, [StringComparison]::OrdinalIgnoreCase)) { throw 'The EXE must be inside BundleDirectory.' }
+        $entryPoint = $exeFullPath.Substring($bundlePrefix.Length).Replace('\', '/')
+        $outputFullPath = [IO.Path]::GetFullPath($OutputPath)
+        foreach ($file in (Get-ChildItem -LiteralPath $bundleRootFull -Force -Recurse -File | Sort-Object FullName)) {
+            if ([string]::Equals([IO.Path]::GetFullPath($file.FullName), $outputFullPath, [StringComparison]::OrdinalIgnoreCase)) { continue }
+            $relativePath = $file.FullName.Substring($bundlePrefix.Length).Replace('\', '/')
+            if ([string]::IsNullOrWhiteSpace($relativePath) -or $relativePath.StartsWith('/') -or $relativePath.Contains(':') -or ($relativePath.Split('/') -contains '..')) { throw ('Unsafe bundle path: {0}' -f $relativePath) }
+            $packageFiles.Add([pscustomobject]@{ Path = $file.FullName; EntryName = $relativePath })
+        }
+        if (-not ($packageFiles | Where-Object { [string]::Equals($_.Path, $exeFullPath, [StringComparison]::OrdinalIgnoreCase) })) { throw 'The selected EXE was not found inside the bundle.' }
+    }
+    $memory = New-Object System.IO.MemoryStream
+    $archive = $null
+    try {
+        $archive = [IO.Compression.ZipArchive]::new($memory, [IO.Compression.ZipArchiveMode]::Create, $true)
+        foreach ($sourceFile in $packageFiles) {
+            $entry = $archive.CreateEntry($sourceFile.EntryName, [IO.Compression.CompressionLevel]::Optimal)
+            $inputStream = [IO.File]::OpenRead($sourceFile.Path)
+            $entryStream = $entry.Open()
+            try { $inputStream.CopyTo($entryStream) }
+            finally { $entryStream.Dispose(); $inputStream.Dispose() }
+        }
+    } finally {
+        if ($null -ne $archive) { $archive.Dispose() }
+    }
+    try { $archiveBytes = $memory.ToArray() }
+    finally { $memory.Dispose() }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $packageHash = ([BitConverter]::ToString($sha.ComputeHash($archiveBytes))).Replace('-', '') }
+    finally { $sha.Dispose() }
+    return [pscustomobject]@{
+        Base64 = [Convert]::ToBase64String($archiveBytes)
+        Hash = $packageHash
+        ExeHash = $exeHash
+        EntryPoint = $entryPoint
+        FileCount = $packageFiles.Count
+        ExeLength = (Get-Item -LiteralPath $exeFullPath).Length
+    }
+}
+
+function New-ExeRunnerScript {
+    param([Parameter(Mandatory = $true)] $Package)
+    $payloadLines = New-Object 'System.Collections.Generic.List[string]'
+    for ($offset = 0; $offset -lt $Package.Base64.Length; $offset += 60000) {
+        $count = [Math]::Min(60000, $Package.Base64.Length - $offset)
+        $payloadLines.Add(("    '{0}'" -f $Package.Base64.Substring($offset, $count)))
+    }
+    $entryPointBase64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Package.EntryPoint))
+    $template = @'
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression
+$packageHash = '__PACKAGE_HASH__'
+$expectedExeHash = '__EXE_HASH__'
+$entryPoint = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__ENTRY_POINT__'))
+$payloadBase64 = @(
+__PAYLOAD_LINES__
+) -join ''
+$payloadBytes = [Convert]::FromBase64String($payloadBase64)
+$sha = [Security.Cryptography.SHA256]::Create()
+try { $actualPackageHash = ([BitConverter]::ToString($sha.ComputeHash($payloadBytes))).Replace('-', '') }
+finally { $sha.Dispose() }
+if ($actualPackageHash -ne $packageHash) { throw 'The embedded package failed its SHA-256 check.' }
+$localRoot = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+if ([string]::IsNullOrWhiteSpace($localRoot)) { $localRoot = [IO.Path]::GetTempPath() }
+$cacheRoot = Join-Path $localRoot 'ExeToPs1'
+$installRoot = Join-Path $cacheRoot $packageHash
+$markerPath = Join-Path $cacheRoot ($packageHash + '.complete')
+$exePath = Join-Path $installRoot $entryPoint.Replace('/', [IO.Path]::DirectorySeparatorChar)
+$needsExtract = $true
+if (Test-Path -LiteralPath $markerPath -PathType Leaf) {
+    $markerValue = [IO.File]::ReadAllText($markerPath)
+    if ($markerValue -eq $packageHash -and (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+        $cachedExeHash = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash
+        if ($cachedExeHash -eq $expectedExeHash) { $needsExtract = $false }
+    }
+}
+if ($needsExtract) {
+    if (Test-Path -LiteralPath $installRoot) { Remove-Item -LiteralPath $installRoot -Recurse -Force }
+    [void](New-Item -ItemType Directory -Path $installRoot -Force)
+    $payloadStream = [IO.MemoryStream]::new($payloadBytes)
+    $archive = $null
+    try {
+        $archive = [IO.Compression.ZipArchive]::new($payloadStream, [IO.Compression.ZipArchiveMode]::Read, $true)
+        $rootPrefix = [IO.Path]::GetFullPath($installRoot).TrimEnd([char[]]@([char]92, [char]47)) + [IO.Path]::DirectorySeparatorChar
+        foreach ($entry in $archive.Entries) {
+            $relativePath = $entry.FullName.Replace('\', '/')
+            if ([string]::IsNullOrWhiteSpace($relativePath) -or $relativePath.StartsWith('/') -or $relativePath.Contains(':') -or ($relativePath.Split('/') -contains '..')) { throw ('Unsafe embedded path: {0}' -f $relativePath) }
+            $destinationPath = [IO.Path]::GetFullPath((Join-Path $installRoot $relativePath.Replace('/', [IO.Path]::DirectorySeparatorChar)))
+            if (-not $destinationPath.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) { throw ('Embedded path escapes the extraction folder: {0}' -f $relativePath) }
+            $destinationDirectory = [IO.Path]::GetDirectoryName($destinationPath)
+            if (-not (Test-Path -LiteralPath $destinationDirectory -PathType Container)) { [void](New-Item -ItemType Directory -Path $destinationDirectory -Force) }
+            $entryStream = $entry.Open()
+            $outputStream = [IO.File]::Open($destinationPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            try { $entryStream.CopyTo($outputStream) }
+            finally { $outputStream.Dispose(); $entryStream.Dispose() }
+        }
+    } finally {
+        if ($null -ne $archive) { $archive.Dispose() }
+        $payloadStream.Dispose()
+    }
+    if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) { throw 'The bundled EXE was not found after extraction.' }
+    $extractedExeHash = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash
+    if ($extractedExeHash -ne $expectedExeHash) { throw 'The extracted EXE failed its SHA-256 check.' }
+    [IO.File]::WriteAllText($markerPath, $packageHash)
+}
+if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) { throw ('Bundled EXE is missing: {0}' -f $exePath) }
+$startInfo = New-Object System.Diagnostics.ProcessStartInfo
+$startInfo.FileName = $exePath
+$startInfo.WorkingDirectory = [IO.Path]::GetDirectoryName($exePath)
+$startInfo.UseShellExecute = $false
+$quotedArguments = New-Object 'System.Collections.Generic.List[string]'
+foreach ($argument in $args) { $quotedArguments.Add((ConvertTo-WindowsCommandLineArgument -Value ([string]$argument))) }
+$startInfo.Arguments = [string]::Join(' ', $quotedArguments.ToArray())
+Write-Host ('Running the bundled executable: {0}' -f $entryPoint)
+try { $process = [Diagnostics.Process]::Start($startInfo) }
+catch [ComponentModel.Win32Exception] {
+    if ($_.Exception.NativeErrorCode -ne 740) { throw }
+    $startInfo.UseShellExecute = $true
+    $startInfo.Verb = 'runas'
+    $process = [Diagnostics.Process]::Start($startInfo)
+}
+if ($null -eq $process) { throw 'Windows could not start the bundled EXE.' }
+try {
+    $process.WaitForExit()
+    $exitCode = $process.ExitCode
+} finally { $process.Dispose() }
+exit $exitCode
+'@
+    $template = $template.Replace('__PACKAGE_HASH__', $Package.Hash)
+    $template = $template.Replace('__EXE_HASH__', $Package.ExeHash)
+    $template = $template.Replace('__ENTRY_POINT__', $entryPointBase64)
+    $template = $template.Replace('__PAYLOAD_LINES__', [string]::Join([Environment]::NewLine, $payloadLines.ToArray()))
+    return $template
+}
+
 if (-not $Path -or $Path.Count -eq 0) {
-    Write-Host 'Usage: Drag one or more .exe files onto this script.' -ForegroundColor Yellow
-    [void](Read-Host 'Press Enter to close')
+    Write-Host 'Usage: ExeToPs1.ps1 <one or more .exe files> [-BundleDirectory <folder>] [-StaticManagedTranslation]' -ForegroundColor Yellow
     exit 1
 }
 
@@ -1638,6 +1814,15 @@ foreach ($inputPath in $Path) {
         if ([IO.Path]::GetExtension($resolved) -ine '.exe') { throw 'The input file must have an .exe extension.' }
         $item = Get-Item -LiteralPath $resolved
         if ($item.PSIsContainer) { throw 'The input path is a folder, not an executable file.' }
+        if (-not $StaticManagedTranslation) {
+            $outputPath = Join-Path -Path $item.DirectoryName -ChildPath ($item.BaseName + '_handled.ps1')
+            $package = New-EmbeddedExePackage -ExePath $resolved -BundleDirectory $BundleDirectory -OutputPath $outputPath
+            $generated = New-ExeRunnerScript -Package $package
+            Set-Content -LiteralPath $outputPath -Value $generated -Encoding UTF8
+            Write-Host ('Created self-contained PS1: {0}' -f $outputPath) -ForegroundColor Green
+            Write-Host ('  Embedded {0} file(s), including the {1}-byte EXE. The PS1 runs the original program on Windows.' -f $package.FileCount, $package.ExeLength)
+            continue
+        }
 
         # Read every byte so the hash, PE classification, and string scan cover the entire file.
         $bytes = [IO.File]::ReadAllBytes($resolved)
@@ -1809,4 +1994,3 @@ if ($ShowStrings) {
     }
 }
 
-if ($Host.Name -match 'ConsoleHost') { [void](Read-Host 'Press Enter to close') }
