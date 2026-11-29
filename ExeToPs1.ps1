@@ -1,5 +1,5 @@
-# Static EXE inspection and limited managed-IL-to-PowerShell translator.
-# Never invokes the supplied EXE. Unsupported instructions are reported, not run.
+# Managed IL to PowerShell translator plus Qiling/Unicorn emulation for native x86/x64 PE files.
+# Native code runs in the emulator process; the Windows process loader does not start the source EXE.
 [CmdletBinding()]
 param(
     [Parameter(Position = 0, ValueFromRemainingArguments = $true)]
@@ -3318,6 +3318,598 @@ function Convert-SimpleManagedEntryPoint {
     return $output.ToArray()
 }
 
+$nativeEmulatorPython = @'
+import os
+import shutil
+import socket
+import sys
+import ctypes
+from qiling.os.windows import registry
+
+class EmptyRegistry:
+    def __init__(self, ql, hivedir):
+        self.ql = ql
+    def exists(self, *args): return False
+    def read(self, *args): return (None, None)
+    def write(self, *args): pass
+    def create(self, *args): pass
+    def delete(self, *args): pass
+    def save(self, *args): pass
+
+registry.RegistryManager = EmptyRegistry
+from qiling import Qiling
+from qiling.const import QL_ARCH, QL_OS, QL_STOP, QL_VERBOSE
+from qiling.os.const import BOOL, DWORD, HANDLE, INT, POINTER, UINT, WSTRING
+from qiling.os.windows.api import LPDWORD, LPVOID, LPWSTR, ULONG, SIZE_T
+from qiling.os.windows.const import STD_ERROR_HANDLE, STD_OUTPUT_HANDLE
+from qiling.os.windows.fncc import CDECL, STDCALL, winsdkapi
+
+target = sys.argv[1]
+rootfs = sys.argv[2]
+arch = QL_ARCH.X8664 if sys.argv[3] == 'x64' else QL_ARCH.X86
+host_system_dir = sys.argv[4]
+source_dir = sys.argv[5]
+program_args = sys.argv[6:]
+guest_system_dir = os.path.join(rootfs, 'Windows', 'System32')
+guest_program_dir = os.path.dirname(target)
+os.makedirs(guest_system_dir, exist_ok=True)
+
+import pefile
+pending = [target]
+pending.extend(os.path.join(host_system_dir, name) for name in
+               ('ntdll.dll', 'kernel32.dll', 'kernelbase.dll', 'ucrtbase.dll', 'mscoree.dll'))
+seen = set()
+while pending:
+    candidate = pending.pop()
+    key = os.path.basename(candidate).lower()
+    if key == 'aiprompts.txt' or '(m)' in key:
+        continue
+    if key in seen:
+        continue
+    seen.add(key)
+
+    source = candidate if os.path.isfile(candidate) else None
+    if source is None:
+        for folder in (source_dir, host_system_dir):
+            probe = os.path.join(folder, key)
+            if os.path.isfile(probe):
+                source = probe
+                break
+    if source is None:
+        continue
+
+    source_path = os.path.abspath(source).lower()
+    target_path = os.path.abspath(target).lower()
+    host_dir = os.path.abspath(host_system_dir).lower()
+    source_folder = os.path.abspath(source_dir).lower()
+    if source_path == target_path or (os.path.dirname(source_path) == source_folder and source_folder != host_dir):
+        destination_dir = guest_program_dir
+    else:
+        destination_dir = guest_system_dir
+    destination = os.path.join(destination_dir, os.path.basename(source))
+    if os.path.abspath(source).lower() != os.path.abspath(destination).lower():
+        shutil.copy2(source, destination)
+
+    try:
+        image = pefile.PE(source, fast_load=True)
+        image.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY['IMAGE_DIRECTORY_ENTRY_IMPORT']])
+        if hasattr(image, 'DIRECTORY_ENTRY_IMPORT'):
+            pending.extend(entry.dll.decode('ascii', errors='ignore') for entry in image.DIRECTORY_ENTRY_IMPORT)
+        image.close()
+    except Exception:
+        pass
+
+ql = Qiling([target] + program_args, rootfs=rootfs, ostype=QL_OS.WINDOWS,
+            archtype=arch, verbose=QL_VERBOSE.OFF, stop=QL_STOP.EXIT_TRAP)
+host_username = os.environ.get('USERNAME') or str(ql.os.username)
+host_domain = os.environ.get('USERDOMAIN') or socket.gethostname()
+try:
+    ql.os.profile['USER']['username'] = host_username
+    ql.os.username = host_username
+except Exception:
+    pass
+@winsdkapi(cc=STDCALL, params={'uExitCode': UINT})
+def emulate_exit_process(ql, address, params):
+    ql.os.exit_code = params['uExitCode']
+    ql.emu_stop()
+ql.os.set_api('ExitProcess', emulate_exit_process)
+@winsdkapi(cc=CDECL, params={'status': INT})
+def emulate_crt_exit(ql, address, params):
+    ql.os.exit_code = int(params['status']) & 0xff
+    ql.emu_stop()
+    return None
+for exit_api in ('exit', '_exit', '_Exit', 'quick_exit'):
+    ql.os.set_api(exit_api, emulate_crt_exit)
+@winsdkapi(cc=STDCALL, params={'hProcess': HANDLE, 'uExitCode': UINT})
+def emulate_terminate_process(ql, address, params):
+    ql.os.exit_code = int(params['uExitCode']) & 0xff
+    ql.emu_stop()
+    return 1
+ql.os.set_api('TerminateProcess', emulate_terminate_process)
+@winsdkapi(cc=STDCALL, params={'name': LPWSTR, 'namelen': INT})
+def emulate_gethostname(ql, address, params):
+    name = params['name']
+    namelen = params['namelen']
+    encoded = (socket.gethostname() + chr(0)).encode('utf-16le')
+    if not name or namelen < len(encoded) // 2:
+        ql.os.last_error = 10014
+        return -1
+    ql.mem.write(name, encoded)
+    return 0
+ql.os.set_api('GetHostNameW', emulate_gethostname)
+@winsdkapi(cc=CDECL, params={'stream': POINTER, 'format': WSTRING})
+def emulate_fwprintf(ql, address, params):
+    format_string = params['format'] or ''
+    args = ql.os.fcall.readEllipsis(params.values())
+    count, update_args = ql.os.utils.printf(format_string, args, wstring=True)
+    update_args(params)
+    return count
+ql.os.set_api('fwprintf', emulate_fwprintf)
+@winsdkapi(cc=CDECL, params={'fd': INT, 'buffer': POINTER, 'count': UINT})
+def emulate_crt_write(ql, address, params):
+    fd = params['fd']
+    count = params['count']
+    if fd not in (1, 2) or not params['buffer']:
+        return -1
+    data = ql.mem.read(params['buffer'], count)
+    stream = ql.os.stdout if fd == 1 else ql.os.stderr
+    stream.write(bytes(data))
+    return count
+ql.os.set_api('_write', emulate_crt_write)
+@winsdkapi(cc=CDECL, params={'stream': POINTER})
+def emulate_crt_fileno(ql, address, params):
+    return 1
+ql.os.set_api('_fileno', emulate_crt_fileno)
+@winsdkapi(cc=CDECL, params={'fd': INT})
+def emulate_crt_get_osfhandle(ql, address, params):
+    return STD_ERROR_HANDLE if params['fd'] == 2 else STD_OUTPUT_HANDLE
+ql.os.set_api('_get_osfhandle', emulate_crt_get_osfhandle)
+@winsdkapi(cc=STDCALL, params={'hFile': HANDLE})
+def emulate_get_file_type(ql, address, params):
+    handle_value = int(params['hFile']) & 0xffffffff
+    if handle_value in (STD_OUTPUT_HANDLE, STD_ERROR_HANDLE):
+        return 2
+    handle = ql.os.handle_manager.get(params['hFile'])
+    if handle is None:
+        ql.os.last_error = 6
+        return 0
+    return 1
+ql.os.set_api('GetFileType', emulate_get_file_type)
+@winsdkapi(cc=STDCALL, params={'hConsoleHandle': HANDLE, 'lpMode': LPDWORD})
+def emulate_get_console_mode(ql, address, params):
+    handle_value = int(params['hConsoleHandle']) & 0xffffffff
+    if handle_value not in (STD_OUTPUT_HANDLE, STD_ERROR_HANDLE):
+        ql.os.last_error = 6
+        return 0
+    if params['lpMode']:
+        ql.mem.write_ptr(params['lpMode'], 7, 4)
+    return 1
+ql.os.set_api('GetConsoleMode', emulate_get_console_mode)
+@winsdkapi(cc=CDECL, params={'fd': INT, 'mode': INT})
+def emulate_crt_setmode(ql, address, params):
+    return 0
+ql.os.set_api('_setmode', emulate_crt_setmode)
+@winsdkapi(cc=CDECL, params={'fd': INT})
+def emulate_crt_isatty(ql, address, params):
+    return 1 if params['fd'] in (1, 2) else 0
+ql.os.set_api('_isatty', emulate_crt_isatty)
+@winsdkapi(cc=CDECL, params={'stream': POINTER})
+def emulate_crt_fflush(ql, address, params):
+    return 0
+ql.os.set_api('fflush', emulate_crt_fflush)
+@winsdkapi(cc=CDECL, params={'locknum': INT})
+def emulate_crt_lock(ql, address, params):
+    return 0
+ql.os.set_api('_lock', emulate_crt_lock)
+ql.os.set_api('_unlock', emulate_crt_lock)
+@winsdkapi(cc=CDECL, params={'codepage': INT})
+def emulate_crt_setmbcp(ql, address, params):
+    return 0
+ql.os.set_api('_setmbcp', emulate_crt_setmbcp)
+@winsdkapi(cc=CDECL, params={})
+def emulate_crt_iob_func(ql, address, params):
+    return 0
+ql.os.set_api('__iob_func', emulate_crt_iob_func)
+@winsdkapi(cc=STDCALL, params={
+    'hConsoleOutput': HANDLE,
+    'lpBuffer': LPVOID,
+    'nNumberOfCharsToWrite': DWORD,
+    'lpNumberOfCharsWritten': LPDWORD,
+    'lpReserved': LPVOID
+})
+def emulate_write_console_w(ql, address, params):
+    handle = int(params['hConsoleOutput']) & 0xffffffff
+    if handle not in (STD_OUTPUT_HANDLE, STD_ERROR_HANDLE) or not params['lpBuffer']:
+        ql.os.last_error = 6
+        return 0
+    count = max(0, min(int(params['nNumberOfCharsToWrite']), 1024 * 1024))
+    data = ql.mem.read(params['lpBuffer'], count * 2)
+    text = data.decode('utf-16le', errors='replace')
+    stream = ql.os.stdout if handle == STD_OUTPUT_HANDLE else ql.os.stderr
+    stream.write(text.encode('utf-8'))
+    if params['lpNumberOfCharsWritten']:
+        ql.mem.write_ptr(params['lpNumberOfCharsWritten'], count, 4)
+    return 1
+ql.os.set_api('WriteConsoleW', emulate_write_console_w)
+@winsdkapi(cc=STDCALL, params={
+    'hFile': HANDLE,
+    'lpBuffer': LPVOID,
+    'nNumberOfBytesToWrite': DWORD,
+    'lpNumberOfBytesWritten': LPDWORD,
+    'lpOverlapped': LPVOID
+})
+def emulate_write_file(ql, address, params):
+    raw_handle = int(params['hFile']) & 0xffffffff
+    buffer = params['lpBuffer']
+    count = max(0, min(int(params['nNumberOfBytesToWrite']), 16 * 1024 * 1024))
+    if not buffer and count:
+        ql.os.last_error = 998
+        return 0
+    data = bytes(ql.mem.read(buffer, count)) if count else b''
+    if raw_handle in (STD_OUTPUT_HANDLE, STD_ERROR_HANDLE):
+        stream = ql.os.stdout if raw_handle == STD_OUTPUT_HANDLE else ql.os.stderr
+        stream.write(data)
+        if ql.os.stats:
+            ql.os.stats.log_string(data.decode('utf-8', errors='replace'))
+        written = count
+    else:
+        handle = ql.os.handle_manager.get(params['hFile'])
+        if handle is None:
+            ql.os.last_error = 6
+            return 0
+        written = handle.obj.write(data)
+    if params['lpNumberOfBytesWritten']:
+        ql.mem.write_ptr(params['lpNumberOfBytesWritten'], written, 4)
+    return 1
+ql.os.set_api('WriteFile', emulate_write_file)
+@winsdkapi(cc=STDCALL, params={
+    'dwFlags': DWORD,
+    'lpSource': LPVOID,
+    'dwMessageId': DWORD,
+    'dwLanguageId': DWORD,
+    'lpBuffer': LPWSTR,
+    'nSize': DWORD,
+    'Arguments': LPVOID
+})
+def emulate_format_message_w(ql, address, params):
+    flags = int(params['dwFlags'])
+    allocated = bool(flags & 0x100)
+    capacity = max(1, min(int(params['nSize']), 65536))
+    output = ''
+    if os.environ.get('EXETOPS1_DEBUG') == '1':
+        print('HOOK FormatMessageW flags=0x%x message=0x%x source=0x%x size=%d' %
+              (flags, int(params['dwMessageId']), int(params['lpSource'] or 0), int(params['nSize'])), file=sys.stderr)
+    if flags & 0x400:
+        source = params['lpSource']
+        if not source:
+            ql.os.last_error = 87
+            return 0
+        output = ql.os.utils.read_wstring(source)
+    elif flags & 0x1000:
+        capacity = max(capacity, 2048 if allocated else capacity)
+        native_buffer = ctypes.create_unicode_buffer(capacity)
+        native_format_message = ctypes.WinDLL('kernel32', use_last_error=True).FormatMessageW
+        native_format_message.argtypes = [ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32,
+                                          ctypes.c_uint32, ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_void_p]
+        native_format_message.restype = ctypes.c_uint32
+        native_flags = (flags & ~0x100) | 0x200
+        written = native_format_message(native_flags, None, int(params['dwMessageId']),
+                                        int(params['dwLanguageId']), native_buffer, capacity, None)
+        if not written:
+            ql.os.last_error = ctypes.get_last_error() or 317
+            return 0
+        output = native_buffer.value
+    elif flags & 0x800:
+        capacity = max(capacity, 2048 if allocated else capacity)
+        source_handle = int(params['lpSource']) if params['lpSource'] else 0
+        image = ql.loader.find_containing_image(source_handle) if source_handle else None
+        if image is None:
+            ql.os.last_error = 317
+            return 0
+        load_library = ctypes.WinDLL('kernel32', use_last_error=True).LoadLibraryExW
+        load_library.argtypes = [ctypes.c_wchar_p, ctypes.c_void_p, ctypes.c_uint32]
+        load_library.restype = ctypes.c_void_p
+        module = load_library(image.path, None, 0x2)
+        if not module:
+            ql.os.last_error = ctypes.get_last_error() or 126
+            return 0
+        try:
+            native_buffer = ctypes.create_unicode_buffer(capacity)
+            native_format_message = ctypes.WinDLL('kernel32', use_last_error=True).FormatMessageW
+            native_format_message.argtypes = [ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32,
+                                              ctypes.c_uint32, ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_void_p]
+            native_format_message.restype = ctypes.c_uint32
+            native_flags = (flags & ~0x100) | 0x200
+            written = native_format_message(native_flags, module, int(params['dwMessageId']),
+                                            int(params['dwLanguageId']), native_buffer, capacity, None)
+            if not written:
+                ql.os.last_error = ctypes.get_last_error() or 317
+                return 0
+            output = native_buffer.value
+        finally:
+            free_library = ctypes.WinDLL('kernel32').FreeLibrary
+            free_library.argtypes = [ctypes.c_void_p]
+            free_library.restype = ctypes.c_int
+            free_library(module)
+    else:
+        ql.os.last_error = 317
+        return 0
+    if os.environ.get('EXETOPS1_DEBUG') == '1':
+        print('HOOK FormatMessageW result=' + repr(output), file=sys.stderr)
+    output = output[:max(0, capacity - 1)]
+    if allocated:
+        guest_buffer = ql.os.heap.alloc((len(output) + 1) * 2)
+        ql.mem.write(guest_buffer, (output + chr(0)).encode('utf-16le'))
+        if not params['lpBuffer']:
+            ql.os.last_error = 87
+            return 0
+        ql.mem.write_ptr(params['lpBuffer'], guest_buffer, ql.arch.pointersize)
+    elif params['lpBuffer']:
+        ql.mem.write(params['lpBuffer'], (output + chr(0)).encode('utf-16le'))
+    else:
+        ql.os.last_error = 87
+        return 0
+    return len(output)
+ql.os.set_api('FormatMessageW', emulate_format_message_w)
+@winsdkapi(cc=STDCALL, params={'hHeap': HANDLE, 'dwFlags': DWORD, 'lpMem': LPVOID})
+def emulate_heap_validate(ql, address, params):
+    return 1
+ql.os.set_api('HeapValidate', emulate_heap_validate)
+@winsdkapi(cc=STDCALL, params={'HeapHandle': HANDLE, 'Flags': ULONG, 'BaseAddress': LPVOID})
+def emulate_rtl_validate_heap(ql, address, params):
+    return 1
+ql.os.set_api('RtlValidateHeap', emulate_rtl_validate_heap)
+@winsdkapi(cc=STDCALL, params={})
+def emulate_service_session_id(ql, address, params):
+    return 0
+ql.os.set_api('RtlGetCurrentServiceSessionId', emulate_service_session_id)
+def read_pe_string_resource(ql, module_handle, string_id):
+    try:
+        image = ql.loader.find_containing_image(int(module_handle)) if module_handle else None
+        if image is None:
+            image = ql.loader.images[0] if ql.loader.images else None
+        if image is None:
+            return None
+        pe = pefile.PE(image.path, fast_load=False)
+        try:
+            resources = getattr(pe, 'DIRECTORY_ENTRY_RESOURCE', None)
+            if resources is None:
+                return None
+            block_id = (int(string_id) >> 4) + 1
+            slot = int(string_id) & 15
+            for type_entry in resources.entries:
+                if type_entry.id != 6 or not type_entry.directory:
+                    continue
+                for block_entry in type_entry.directory.entries:
+                    if block_entry.id != block_id or not block_entry.directory:
+                        continue
+                    for language_entry in block_entry.directory.entries:
+                        data_entry = language_entry.data.struct
+                        raw = pe.get_data(data_entry.OffsetToData, data_entry.Size)
+                        offset = 0
+                        for index in range(16):
+                            if offset + 2 > len(raw):
+                                return None
+                            length = int.from_bytes(raw[offset:offset + 2], 'little')
+                            offset += 2
+                            size = length * 2
+                            if offset + size > len(raw):
+                                return None
+                            if index == slot:
+                                return raw[offset:offset + size].decode('utf-16le', errors='replace')
+                            offset += size
+        finally:
+            pe.close()
+    except Exception:
+        return None
+    return None
+@winsdkapi(cc=STDCALL, params={
+    'hInstance': HANDLE, 'uID': UINT, 'lpBuffer': LPWSTR, 'cchBufferMax': INT
+})
+def emulate_load_string_w(ql, address, params):
+    value = read_pe_string_resource(ql, params['hInstance'], params['uID'])
+    if value is None:
+        ql.os.last_error = 1813
+        return 0
+    count = max(0, int(params['cchBufferMax']))
+    if count and params['lpBuffer']:
+        value = value[:max(0, count - 1)]
+        ql.mem.write(params['lpBuffer'], (value + chr(0)).encode('utf-16le'))
+    return len(value)
+ql.os.set_api('LoadStringW', emulate_load_string_w)
+@winsdkapi(cc=STDCALL, params={
+    'hInstance': HANDLE, 'uID': UINT, 'lpBuffer': LPVOID, 'cchBufferMax': INT
+})
+def emulate_load_string_a(ql, address, params):
+    value = read_pe_string_resource(ql, params['hInstance'], params['uID'])
+    if value is None:
+        ql.os.last_error = 1813
+        return 0
+    count = max(0, int(params['cchBufferMax']))
+    if count and params['lpBuffer']:
+        encoded = value.encode('mbcs', errors='replace')[:max(0, count - 1)]
+        ql.mem.write(params['lpBuffer'], encoded + bytes([0]))
+        return len(encoded)
+    return len(value)
+ql.os.set_api('LoadStringA', emulate_load_string_a)
+def format_extended_username(name_format):
+    if name_format == 2:
+        return host_domain + '\\' + host_username
+    if name_format in (8,):
+        return host_username
+    if name_format in (3, 7, 9):
+        return host_username
+    if name_format == 12:
+        return host_domain
+    return host_username
+def write_extended_username(ql, name_format, buffer, size_pointer, wide):
+    value = format_extended_username(int(name_format))
+    encoded = (value + chr(0)).encode('utf-16le') if wide else (value + chr(0)).encode('mbcs', errors='replace')
+    required = len(encoded) // 2 if wide else len(encoded)
+    available = ql.mem.read_ptr(size_pointer, 4) if size_pointer else 0
+    if os.environ.get('EXETOPS1_DEBUG') == '1':
+        print('HOOK GetUserNameEx name_format=%d available=%d required=%d wide=%s' %
+              (int(name_format), available, required, wide), file=sys.stderr)
+    if not buffer or available < required:
+        if size_pointer:
+            ql.mem.write_ptr(size_pointer, required, 4)
+        ql.os.last_error = 234
+        return 0
+    ql.mem.write(buffer, encoded)
+    if size_pointer:
+        ql.mem.write_ptr(size_pointer, required - 1, 4)
+    return 1
+@winsdkapi(cc=STDCALL, params={
+    'NameFormat': DWORD, 'lpNameBuffer': LPWSTR, 'nSize': LPDWORD
+})
+def emulate_get_user_name_ex_w(ql, address, params):
+    return write_extended_username(ql, params['NameFormat'], params['lpNameBuffer'], params['nSize'], True)
+ql.os.set_api('GetUserNameExW', emulate_get_user_name_ex_w)
+@winsdkapi(cc=STDCALL, params={
+    'NameFormat': DWORD, 'lpNameBuffer': LPVOID, 'nSize': LPDWORD
+})
+def emulate_get_user_name_ex_a(ql, address, params):
+    return write_extended_username(ql, params['NameFormat'], params['lpNameBuffer'], params['nSize'], False)
+ql.os.set_api('GetUserNameExA', emulate_get_user_name_ex_a)
+errno_storage = ql.os.heap.alloc(4)
+@winsdkapi(cc=CDECL, params={
+    'buffer': LPWSTR, 'count': SIZE_T, 'format': WSTRING, 'locale': HANDLE, 'arglist': LPVOID
+})
+def emulate_vsnwprintf_l(ql, address, params):
+    buffer = params['buffer']
+    capacity = max(0, min(int(params['count']), 1024 * 1024))
+    if not buffer or capacity == 0:
+        return -1
+    format_string = params['format'] or ''
+    temporary = ql.os.heap.alloc((capacity + 1) * 2)
+    args = ql.os.utils.va_list(params['arglist'])
+    count, update_args = ql.os.utils.sprintf(temporary, format_string, args, wstring=True)
+    update_args(params)
+    copied = min(count, capacity - 1)
+    ql.mem.write(buffer, bytes(ql.mem.read(temporary, copied * 2)) + bytes([0, 0]))
+    return count if count < capacity else -1
+ql.os.set_api('_vsnwprintf_l', emulate_vsnwprintf_l)
+@winsdkapi(cc=CDECL, params={})
+def emulate_crt_errno(ql, address, params):
+    return errno_storage
+ql.os.set_api('_errno', emulate_crt_errno)
+@winsdkapi(cc=CDECL, params={'table': LPVOID})
+def emulate_initialize_onexit_table(ql, address, params):
+    table = params['table']
+    if table:
+        pointer_size = ql.arch.pointersize
+        ql.mem.write(table, bytes(pointer_size * 3))
+    return 1
+ql.os.set_api('_initialize_onexit_table', emulate_initialize_onexit_table)
+@winsdkapi(cc=STDCALL, params={'TraceGuid': LPVOID, 'GuidReg': LPVOID, 'EnableCallback': LPVOID, 'EnableContext': LPVOID, 'RegHandle': LPVOID})
+def emulate_etw_registration(ql, address, params):
+    if params.get('RegHandle'):
+        ql.mem.write_ptr(params['RegHandle'], 0, ql.arch.pointersize)
+    return 0
+ql.os.set_api('EtwRegisterTraceGuidsW', emulate_etw_registration)
+@winsdkapi(cc=STDCALL, params={'ProviderId': LPVOID, 'Callback': LPVOID, 'Context': LPVOID, 'RegHandle': LPVOID})
+def emulate_etw_notification_register(ql, address, params):
+    if params.get('RegHandle'):
+        ql.mem.write_ptr(params['RegHandle'], 0, ql.arch.pointersize)
+    return 0
+ql.os.set_api('EtwNotificationRegister', emulate_etw_notification_register)
+@winsdkapi(cc=CDECL, params={'buffer1': LPVOID, 'buffer2': LPVOID, 'count': SIZE_T})
+def emulate_memicmp(ql, address, params):
+    count = max(0, min(int(params['count']), 1024 * 1024))
+    if count == 0:
+        return 0
+    left = bytes(ql.mem.read(params['buffer1'], count)).lower()
+    right = bytes(ql.mem.read(params['buffer2'], count)).lower()
+    return (left > right) - (left < right)
+ql.os.set_api('_memicmp', emulate_memicmp)
+@winsdkapi(cc=STDCALL, params={'LangId': UINT})
+def emulate_set_thread_ui_language(ql, address, params):
+    return params['LangId'] or 1033
+ql.os.set_api('SetThreadUILanguage', emulate_set_thread_ui_language)
+@winsdkapi(cc=STDCALL, params={})
+def emulate_get_thread_ui_language(ql, address, params):
+    return 1033
+ql.os.set_api('GetThreadUILanguage', emulate_get_thread_ui_language)
+@winsdkapi(cc=STDCALL, params={'CriticalSection': LPVOID})
+def emulate_noop_lock(ql, address, params):
+    return None
+for lock_api in ('RtlEnterCriticalSection', 'RtlLeaveCriticalSection',
+                 'RtlAcquireSRWLockExclusive', 'RtlReleaseSRWLockExclusive'):
+    ql.os.set_api(lock_api, emulate_noop_lock)
+def read_rtl_image_nt_header(ql, base):
+    try:
+        if not base or ql.mem.read(base, 2) != b'MZ':
+            return 0
+        nt_offset = int.from_bytes(ql.mem.read(base + 0x3c, 4), 'little')
+        if nt_offset < 0x40 or nt_offset > 0x1000000:
+            return 0
+        if ql.mem.read(base + nt_offset, 4) != b'PE\x00\x00':
+            return 0
+        return base + nt_offset
+    except Exception:
+        return 0
+@winsdkapi(cc=STDCALL, params={'BaseAddress': LPVOID})
+def emulate_rtl_image_nt_header(ql, address, params):
+    return read_rtl_image_nt_header(ql, params['BaseAddress'])
+ql.os.set_api('RtlImageNtHeader', emulate_rtl_image_nt_header)
+@winsdkapi(cc=STDCALL, params={
+    'Flags': DWORD, 'BaseAddress': LPVOID, 'Size': SIZE_T, 'OutHeaders': LPVOID
+})
+def emulate_rtl_image_nt_header_ex(ql, address, params):
+    header = read_rtl_image_nt_header(ql, params['BaseAddress'])
+    if not header:
+        return 0xC000007B
+    if params['OutHeaders']:
+        ql.mem.write_ptr(params['OutHeaders'], header, ql.arch.pointersize)
+    return 0
+ql.os.set_api('RtlImageNtHeaderEx', emulate_rtl_image_nt_header_ex)
+@winsdkapi(cc=STDCALL, params={'UnicodeString': LPVOID})
+def emulate_rtl_free_unicode_string(ql, address, params):
+    return None
+ql.os.set_api('RtlFreeUnicodeString', emulate_rtl_free_unicode_string)
+@winsdkapi(cc=STDCALL, params={'Status': DWORD})
+def emulate_rtl_status_to_dos_error(ql, address, params):
+    status = int(params['Status']) & 0xffffffff
+    return 0 if status == 0 else {0xC0000005: 998, 0xC0000022: 5, 0xC0000008: 6}.get(status, 317)
+ql.os.set_api('RtlNtStatusToDosError', emulate_rtl_status_to_dos_error)
+@winsdkapi(cc=STDCALL, params={'Flags': DWORD, 'LanguageCount': LPDWORD,
+                              'LanguageBuffer': LPWSTR, 'BufferLength': LPDWORD})
+def emulate_rtl_get_thread_preferred_ui_languages(ql, address, params):
+    languages = 'en-US' + chr(0) + chr(0)
+    required = len(languages)
+    if params['LanguageCount']:
+        ql.mem.write_ptr(params['LanguageCount'], 1, 4)
+    capacity = ql.mem.read_ptr(params['BufferLength'], 4) if params['BufferLength'] else 0
+    if params['BufferLength']:
+        ql.mem.write_ptr(params['BufferLength'], required, 4)
+    if params['LanguageBuffer'] and capacity >= required:
+        ql.mem.write(params['LanguageBuffer'], languages.encode('utf-16le'))
+        return 0
+    return 0xC0000023
+ql.os.set_api('RtlGetThreadPreferredUILanguages', emulate_rtl_get_thread_preferred_ui_languages)
+def dump_emulator_api_trace():
+    if os.environ.get('EXETOPS1_DEBUG') == '1':
+        ordered_calls = []
+        for api_name, calls in sorted(ql.os.stats.syscalls.items()):
+            print('API_TRACE %s calls=%d last_return=%r' %
+                  (api_name, len(calls), calls[-1].get('retval') if calls else None), file=sys.stderr)
+            ordered_calls.extend((call.get('position', 0), api_name, call) for call in calls)
+        for position, api_name, call in sorted(ordered_calls)[-50:]:
+            print('API_LAST %d pc=0x%x ret=0x%x %s retval=%r params=%r' %
+                  (position, int(call.get('address', 0)), int(call.get('retaddr', 0)),
+                   api_name, call.get('retval'), call.get('params')), file=sys.stderr)
+try:
+    ql.run(timeout=300000000, count=50000000)
+    dump_emulator_api_trace()
+except Exception as error:
+    dump_emulator_api_trace()
+    pc = int(getattr(ql.arch.regs, 'arch_pc', 0))
+    print(f'QILING_EMULATION_FAILED at 0x{pc:x}: {type(error).__name__}: {error}', file=sys.stderr)
+    sys.exit(1)
+sys.exit(int(getattr(ql.os, 'exit_code', 0)) & 0xff)
+'@
+$nativeEmulatorPythonB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($nativeEmulatorPython))
+
 if (-not $Path -or $Path.Count -eq 0) {
     Write-Host 'Usage: Drag one or more .exe files onto this script.' -ForegroundColor Yellow
     [void](Read-Host 'Press Enter to close')
@@ -3326,6 +3918,10 @@ if (-not $Path -or $Path.Count -eq 0) {
 
 foreach ($inputPath in $Path) {
     try {
+        $inputCandidate = [IO.Path]::GetFullPath([string]$inputPath)
+        if ($inputCandidate -match '\([Mm]\)' -or [IO.Path]::GetFileName($inputCandidate) -ieq 'aiprompts.txt') {
+            throw 'Refusing to inspect a path covered by the local protected-file rules.'
+        }
         $resolved = (Resolve-Path -LiteralPath $inputPath).Path
         if ([IO.Path]::GetExtension($resolved) -ine '.exe') { throw 'The input file must have an .exe extension.' }
         $item = Get-Item -LiteralPath $resolved
@@ -3344,6 +3940,7 @@ foreach ($inputPath in $Path) {
         $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($resolved)
 
         $translationSucceeded = $false
+        $nativeEmulationAvailable = $false
         $translationDetails = 'No translation was attempted for this file type.'
         $translatedCommands = @()
         if ($pe.Kind -eq '.NET managed PE') {
@@ -3355,6 +3952,10 @@ foreach ($inputPath in $Path) {
                 $directTranslationError = $_.Exception.Message
                 $translationDetails = ('Direct PowerShell translation unavailable: {0}. The source EXE was not started.' -f $directTranslationError)
             }
+        }
+        elseif ($pe.Kind -eq 'Native PE' -and $pe.Architecture -in @('x86', 'x64')) {
+            $nativeEmulationAvailable = $true
+            $translationDetails = 'Runs the PE inside the Qiling/Unicorn x86/x64 emulator with Qiling Windows API hooks. Python and Qiling are required. API coverage is finite; this is emulation, not a static PowerShell translation.'
         }
 
         $data = [ordered]@{
@@ -3580,6 +4181,98 @@ function Invoke-IlInt32Remainder {
 __TRANSLATED_BODY__
 '@
             $generated = $generated.Replace('__TRANSLATED_BODY__', $translatedBody)
+        } elseif ($nativeEmulationAvailable) {
+            $compressedPayloadStream = New-Object System.IO.MemoryStream
+            $payloadCompressor = [IO.Compression.GZipStream]::new($compressedPayloadStream, [IO.Compression.CompressionMode]::Compress, $true)
+            $payloadCompressor.Write($bytes, 0, $bytes.Length)
+            $payloadCompressor.Dispose()
+            $sourcePayload = [Convert]::ToBase64String($compressedPayloadStream.ToArray())
+            $compressedPayloadStream.Dispose()
+            $sourcePayloadLines = New-Object System.Text.StringBuilder
+            for ($payloadOffset = 0; $payloadOffset -lt $sourcePayload.Length; $payloadOffset += 76) {
+                $payloadLength = [Math]::Min(76, $sourcePayload.Length - $payloadOffset)
+                [void]$sourcePayloadLines.Append("    '")
+                [void]$sourcePayloadLines.AppendLine($sourcePayload.Substring($payloadOffset, $payloadLength))
+                [void]$sourcePayloadLines.Insert($sourcePayloadLines.Length - [Environment]::NewLine.Length, "'")
+            }
+            $generated = @'
+[CmdletBinding()]
+param(
+    [Parameter(ValueFromRemainingArguments = $true)]
+    [string[]] $ProgramArguments
+)
+Set-StrictMode -Version 2.0
+$ErrorActionPreference = 'Stop'
+$script:ExeReport = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__REPORT_B64__')) | ConvertFrom-Json
+$exePath = [string]$script:ExeReport.Path
+$sourcePayloadLines = @(
+__SOURCE_PAYLOAD_LINES__
+)
+$sourcePayload = $sourcePayloadLines -join ''
+$compressedPayload = [Convert]::FromBase64String($sourcePayload)
+
+$pythonCommand = Get-Command python.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not $pythonCommand) { throw 'Native PE emulation requires Python 3.10 or newer. Install Python, then run this script again.' }
+$pythonRuntime = & $pythonCommand.Source -c "import sys, struct; print('%d.%d,%d' % (sys.version_info.major, sys.version_info.minor, struct.calcsize('P') * 8))"
+if ($LASTEXITCODE -ne 0) { throw 'Could not query the selected Python runtime.' }
+$pythonRuntimeParts = [string]$pythonRuntime -split ','
+if ($pythonRuntimeParts.Count -ne 2 -or [version]$pythonRuntimeParts[0] -lt [version]'3.10' -or [int]$pythonRuntimeParts[1] -ne 64) {
+    throw 'Native PE emulation requires 64-bit Python 3.10 or newer.'
+}
+$supportRoot = Join-Path $env:LOCALAPPDATA 'ExeToPs1\Qiling-1.4.6'
+if (-not (Test-Path -LiteralPath (Join-Path $supportRoot 'qiling\__init__.py'))) {
+    New-Item -ItemType Directory -Path $supportRoot -Force | Out-Null
+    & $pythonCommand.Source -m pip install --disable-pip-version-check --target $supportRoot 'qiling==1.4.6'
+    if ($LASTEXITCODE -ne 0) { throw 'Could not install the Qiling emulator dependency with pip.' }
+}
+$previousPythonPath = $env:PYTHONPATH
+$env:PYTHONPATH = if ($previousPythonPath) { $supportRoot + [IO.Path]::PathSeparator + $previousPythonPath } else { $supportRoot }
+$tempRoot = Join-Path $env:TEMP ('ExeToPs1-Qiling-' + [Guid]::NewGuid().ToString('N'))
+$windowsRoot = Join-Path $tempRoot 'Windows'
+$system32Path = Join-Path $windowsRoot 'System32'
+$systemDllDirectory = Join-Path $env:SystemRoot 'System32'
+if ([string]$script:ExeReport.Architecture -eq 'x86' -and (Test-Path -LiteralPath (Join-Path $env:SystemRoot 'SysWOW64'))) {
+    $systemDllDirectory = Join-Path $env:SystemRoot 'SysWOW64'
+}
+$programDirectory = Join-Path $windowsRoot 'Temp'
+$runnerPath = Join-Path $programDirectory 'qiling_runner.py'
+$emulatedExePath = Join-Path $programDirectory ([IO.Path]::GetFileName($exePath))
+$pythonRunner = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__PYRUNNER_B64__'))
+$emulatedExitCode = 1
+try {
+    New-Item -ItemType Directory -Path $windowsRoot -Force | Out-Null
+    New-Item -ItemType Directory -Path $system32Path -Force | Out-Null
+    New-Item -ItemType Directory -Path $programDirectory -Force | Out-Null
+    $compressedStream = [IO.MemoryStream]::new($compressedPayload)
+    $decompressor = [IO.Compression.GZipStream]::new($compressedStream, [IO.Compression.CompressionMode]::Decompress)
+    $emulatedExeStream = [IO.File]::Create($emulatedExePath)
+    try { $decompressor.CopyTo($emulatedExeStream) }
+    finally {
+        $emulatedExeStream.Dispose()
+        $decompressor.Dispose()
+        $compressedStream.Dispose()
+    }
+    if ((Get-FileHash -LiteralPath $emulatedExePath -Algorithm SHA256).Hash -ne [string]$script:ExeReport.SHA256) {
+        throw 'The embedded EXE payload failed its SHA-256 integrity check.'
+    }
+    [IO.File]::WriteAllText($runnerPath, $pythonRunner, (New-Object Text.UTF8Encoding($false)))
+    $sourceDirectory = [IO.Path]::GetDirectoryName($exePath)
+    $pythonArguments = @($runnerPath, $emulatedExePath, $tempRoot, [string]$script:ExeReport.Architecture, $systemDllDirectory, $sourceDirectory) + @($ProgramArguments)
+    & $pythonCommand.Source @pythonArguments
+    $emulatedExitCode = [int]$LASTEXITCODE
+}
+finally {
+    $env:PYTHONPATH = $previousPythonPath
+    $compressedPayload = $null
+    $tempRootFull = [IO.Path]::GetFullPath($tempRoot)
+    $tempBaseFull = [IO.Path]::GetFullPath($env:TEMP).TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
+    if ($tempRootFull.StartsWith($tempBaseFull, [StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $tempRootFull)) {
+        Remove-Item -LiteralPath $tempRootFull -Recurse -Force
+    }
+}
+exit $emulatedExitCode
+'@
+            $generated = $generated.Replace('__REPORT_B64__', $encoded).Replace('__PYRUNNER_B64__', $nativeEmulatorPythonB64).Replace('__SOURCE_PAYLOAD_LINES__', $sourcePayloadLines.ToString())
         } else {
             $generated = @'
 [CmdletBinding()]
@@ -3633,7 +4326,13 @@ if ($ShowStrings) {
         $outputPath = Join-Path -Path $item.DirectoryName -ChildPath ($item.BaseName + '_handled.ps1')
         Set-Content -LiteralPath $outputPath -Value $generated -Encoding UTF8
         Write-Host ('Created: {0}' -f $outputPath) -ForegroundColor Green
-        Write-Host ('  Translation supported: {0}. {1}' -f $translationSucceeded, $translationDetails)
+        if ($translationSucceeded) {
+            Write-Host ('  Direct PowerShell translation: supported. {0}' -f $translationDetails)
+        } elseif ($nativeEmulationAvailable) {
+            Write-Host ('  Native emulator: available. {0}' -f $translationDetails)
+        } else {
+            Write-Host ('  Direct PowerShell translation: unavailable. {0}' -f $translationDetails)
+        }
     }
     catch {
         Write-Warning ('Could not process {0}: {1}' -f $inputPath, $_.Exception.Message)
