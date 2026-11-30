@@ -3324,6 +3324,8 @@ import shutil
 import socket
 import sys
 import ctypes
+import struct
+import re
 from qiling.os.windows import registry
 
 class EmptyRegistry:
@@ -3355,6 +3357,78 @@ guest_program_dir = os.path.dirname(target)
 os.makedirs(guest_system_dir, exist_ok=True)
 
 import pefile
+
+def read_host_api_set_map():
+    if ctypes.sizeof(ctypes.c_void_p) != 8:
+        return {}
+    class PROCESS_BASIC_INFORMATION(ctypes.Structure):
+        _fields_ = [('Reserved1', ctypes.c_void_p),
+                    ('PebBaseAddress', ctypes.c_void_p),
+                    ('Reserved2', ctypes.c_void_p * 2),
+                    ('UniqueProcessId', ctypes.c_size_t),
+                    ('Reserved3', ctypes.c_void_p)]
+    ntdll = ctypes.WinDLL('ntdll')
+    query_process = ntdll.NtQueryInformationProcess
+    query_process.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p,
+                              ctypes.c_ulong, ctypes.c_void_p]
+    query_process.restype = ctypes.c_long
+    basic_info = PROCESS_BASIC_INFORMATION()
+    status = query_process(ctypes.windll.kernel32.GetCurrentProcess(), 0,
+                           ctypes.byref(basic_info), ctypes.sizeof(basic_info), None)
+    if status != 0 or not basic_info.PebBaseAddress:
+        return {}
+    api_map_pointer = struct.unpack('<Q', ctypes.string_at(basic_info.PebBaseAddress + 0x68, 8))[0]
+    version, size, flags, count, entries_offset, hashes_offset, hash_factor = struct.unpack(
+        '<7I', ctypes.string_at(api_map_pointer, 28))
+    if version != 6 or size < 28 or count > 100000 or entries_offset > size:
+        return {}
+    api_map = ctypes.string_at(api_map_pointer, size)
+    resolved = {}
+    for index in range(count):
+        entry_offset = entries_offset + index * 24
+        if entry_offset + 24 > size:
+            break
+        entry_flags, name_offset, name_length, hashed_length, value_offset, value_count = struct.unpack_from(
+            '<6I', api_map, entry_offset)
+        if name_offset + name_length > size or value_offset + value_count * 20 > size:
+            continue
+        contract = api_map[name_offset:name_offset + name_length].decode('utf-16le', errors='ignore').casefold()
+        default_host = None
+        fallback_host = None
+        for value_index in range(value_count):
+            value_entry = value_offset + value_index * 20
+            value_flags, alias_offset, alias_length, host_offset, host_length = struct.unpack_from(
+                '<5I', api_map, value_entry)
+            if host_offset + host_length > size or not host_length:
+                continue
+            host = api_map[host_offset:host_offset + host_length].decode('utf-16le', errors='ignore')
+            if not fallback_host:
+                fallback_host = host
+            if not alias_length:
+                default_host = host
+                break
+        host = default_host or fallback_host
+        if contract and host:
+            if not host.casefold().endswith('.dll'):
+                host += '.dll'
+            resolved[contract + '.dll'] = host
+    return resolved
+
+api_set_hosts = read_host_api_set_map()
+
+def resolve_api_set_host(imported_dll):
+    contract = imported_dll.casefold()
+    host = api_set_hosts.get(contract)
+    if host:
+        return host
+    contract_name = contract[:-4] if contract.endswith('.dll') else contract
+    family = re.sub(r'-l[0-9]+(?:-[0-9]+)*$', '', contract_name)
+    family_hosts = [mapped_host for known_contract, mapped_host in api_set_hosts.items()
+                    if re.sub(r'-l[0-9]+(?:-[0-9]+)*$', '', known_contract[:-4]) == family]
+    if family_hosts:
+        return family_hosts[0]
+    return None
+
 pending = [target]
 pending.extend(os.path.join(host_system_dir, name) for name in
                ('ntdll.dll', 'kernel32.dll', 'kernelbase.dll', 'ucrtbase.dll', 'mscoree.dll'))
@@ -3394,10 +3468,65 @@ while pending:
         image = pefile.PE(source, fast_load=True)
         image.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY['IMAGE_DIRECTORY_ENTRY_IMPORT']])
         if hasattr(image, 'DIRECTORY_ENTRY_IMPORT'):
-            pending.extend(entry.dll.decode('ascii', errors='ignore') for entry in image.DIRECTORY_ENTRY_IMPORT)
+            for entry in image.DIRECTORY_ENTRY_IMPORT:
+                imported_dll = entry.dll.decode('ascii', errors='ignore').casefold()
+                api_host = resolve_api_set_host(imported_dll)
+                if api_host:
+                    pending.append(os.path.join(host_system_dir, api_host))
+                elif not imported_dll.startswith(('api-ms-win-', 'ext-ms-win-')):
+                    pending.append(os.path.join(host_system_dir, imported_dll))
         image.close()
     except Exception:
         pass
+
+from qiling.loader.pe import Process
+original_init_imports = Process.init_imports
+original_call_dll_entrypoint = Process.call_dll_entrypoint
+original_load_dll = Process.load_dll
+deferred_dll_entrypoints = []
+def init_imports_with_host_api_sets(self, pe, is_driver):
+    original_names = []
+    original_full_load = None
+    if hasattr(pe, 'DIRECTORY_ENTRY_IMPORT'):
+        original_full_load = pe.full_load
+        pe.full_load()
+        for entry in pe.DIRECTORY_ENTRY_IMPORT:
+            original_name = entry.dll
+            imported_dll = original_name.decode('ascii', errors='ignore').casefold()
+            api_host = resolve_api_set_host(imported_dll)
+            if api_host:
+                entry.dll = api_host.encode('ascii')
+                original_names.append((entry, original_name))
+                if os.environ.get('EXETOPS1_DEBUG') == '1':
+                    print('APISET_RESOLVE %s => %s' % (imported_dll, api_host), file=sys.stderr)
+            elif imported_dll.startswith(('api-ms-win-', 'ext-ms-win-')) and os.environ.get('EXETOPS1_DEBUG') == '1':
+                print('APISET_UNRESOLVED %s' % imported_dll, file=sys.stderr)
+        pe.full_load = lambda: None
+    try:
+        return original_init_imports(self, pe, is_driver)
+    finally:
+        if original_full_load:
+            pe.full_load = original_full_load
+        for entry, original_name in original_names:
+            entry.dll = original_name
+Process.init_imports = init_imports_with_host_api_sets
+def load_dll_with_host_api_sets(self, name, is_driver=False):
+    requested_name = os.path.basename(str(name)).casefold()
+    api_host = resolve_api_set_host(requested_name)
+    if api_host:
+        if '(m)' not in api_host.casefold() and api_host.casefold() != 'aiprompts.txt':
+            host_path = os.path.join(host_system_dir, api_host)
+            guest_path = os.path.join(guest_system_dir, api_host)
+            if os.path.isfile(host_path) and not os.path.isfile(guest_path):
+                shutil.copy2(host_path, guest_path)
+        if os.environ.get('EXETOPS1_DEBUG') == '1':
+            print('APISET_LOAD %s => %s' % (requested_name, api_host), file=sys.stderr)
+        name = api_host
+    return original_load_dll(self, name, is_driver)
+Process.load_dll = load_dll_with_host_api_sets
+def defer_dll_entrypoint(self, dll, dll_base, dll_len, dll_name):
+    deferred_dll_entrypoints.append((self, dll, dll_base, dll_len, dll_name))
+Process.call_dll_entrypoint = defer_dll_entrypoint
 
 ql = Qiling([target] + program_args, rootfs=rootfs, ostype=QL_OS.WINDOWS,
             archtype=arch, verbose=QL_VERBOSE.OFF, stop=QL_STOP.EXIT_TRAP)
@@ -3456,18 +3585,34 @@ def emulate_crt_write(ql, address, params):
     stream.write(bytes(data))
     return count
 ql.os.set_api('_write', emulate_crt_write)
+crt_file_size = 48 if ql.arch.pointersize == 8 else 32
+crt_iob_table = ql.os.heap.alloc(crt_file_size * 3)
+crt_file_offset = 28 if ql.arch.pointersize == 8 else 16
+crt_flag_offset = 24 if ql.arch.pointersize == 8 else 12
+for crt_fd in range(3):
+    crt_stream = crt_iob_table + crt_fd * crt_file_size
+    ql.mem.write_ptr(crt_stream, 0, ql.arch.pointersize)
+    ql.mem.write_ptr(crt_stream + ql.arch.pointersize, 0, 4)
+    ql.mem.write_ptr(crt_stream + ql.arch.pointersize * 2, 0, ql.arch.pointersize)
+    ql.mem.write_ptr(crt_stream + crt_flag_offset, 1 if crt_fd == 0 else 2, 4)
+    ql.mem.write_ptr(crt_stream + crt_file_offset, crt_fd, 4)
 @winsdkapi(cc=CDECL, params={'stream': POINTER})
 def emulate_crt_fileno(ql, address, params):
-    return 1
+    stream_offset = int(params['stream']) - crt_iob_table
+    if stream_offset < 0 or stream_offset % crt_file_size or stream_offset // crt_file_size > 2:
+        return -1
+    return stream_offset // crt_file_size
 ql.os.set_api('_fileno', emulate_crt_fileno)
 @winsdkapi(cc=CDECL, params={'fd': INT})
 def emulate_crt_get_osfhandle(ql, address, params):
+    if params['fd'] == 0:
+        return 0xfffffff6
     return STD_ERROR_HANDLE if params['fd'] == 2 else STD_OUTPUT_HANDLE
 ql.os.set_api('_get_osfhandle', emulate_crt_get_osfhandle)
 @winsdkapi(cc=STDCALL, params={'hFile': HANDLE})
 def emulate_get_file_type(ql, address, params):
     handle_value = int(params['hFile']) & 0xffffffff
-    if handle_value in (STD_OUTPUT_HANDLE, STD_ERROR_HANDLE):
+    if handle_value in (0xfffffff6, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE):
         return 2
     handle = ql.os.handle_manager.get(params['hFile'])
     if handle is None:
@@ -3478,7 +3623,7 @@ ql.os.set_api('GetFileType', emulate_get_file_type)
 @winsdkapi(cc=STDCALL, params={'hConsoleHandle': HANDLE, 'lpMode': LPDWORD})
 def emulate_get_console_mode(ql, address, params):
     handle_value = int(params['hConsoleHandle']) & 0xffffffff
-    if handle_value not in (STD_OUTPUT_HANDLE, STD_ERROR_HANDLE):
+    if handle_value not in (0xfffffff6, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE):
         ql.os.last_error = 6
         return 0
     if params['lpMode']:
@@ -3491,7 +3636,7 @@ def emulate_crt_setmode(ql, address, params):
 ql.os.set_api('_setmode', emulate_crt_setmode)
 @winsdkapi(cc=CDECL, params={'fd': INT})
 def emulate_crt_isatty(ql, address, params):
-    return 1 if params['fd'] in (1, 2) else 0
+    return 1 if params['fd'] in (0, 1, 2) else 0
 ql.os.set_api('_isatty', emulate_crt_isatty)
 @winsdkapi(cc=CDECL, params={'stream': POINTER})
 def emulate_crt_fflush(ql, address, params):
@@ -3508,7 +3653,7 @@ def emulate_crt_setmbcp(ql, address, params):
 ql.os.set_api('_setmbcp', emulate_crt_setmbcp)
 @winsdkapi(cc=CDECL, params={})
 def emulate_crt_iob_func(ql, address, params):
-    return 0
+    return crt_iob_table
 ql.os.set_api('__iob_func', emulate_crt_iob_func)
 @winsdkapi(cc=STDCALL, params={
     'hConsoleOutput': HANDLE,
@@ -3772,6 +3917,7 @@ def emulate_get_user_name_ex_a(ql, address, params):
     return write_extended_username(ql, params['NameFormat'], params['lpNameBuffer'], params['nSize'], False)
 ql.os.set_api('GetUserNameExA', emulate_get_user_name_ex_a)
 errno_storage = ql.os.heap.alloc(4)
+ql.mem.write(errno_storage, bytes(4))
 @winsdkapi(cc=CDECL, params={
     'buffer': LPWSTR, 'count': SIZE_T, 'format': WSTRING, 'locale': HANDLE, 'arglist': LPVOID
 })
@@ -3887,6 +4033,13 @@ def emulate_rtl_get_thread_preferred_ui_languages(ql, address, params):
         return 0
     return 0xC0000023
 ql.os.set_api('RtlGetThreadPreferredUILanguages', emulate_rtl_get_thread_preferred_ui_languages)
+Process.call_dll_entrypoint = original_call_dll_entrypoint
+for loader, dll, dll_base, dll_len, dll_name in deferred_dll_entrypoints:
+    try:
+        original_call_dll_entrypoint(loader, dll, dll_base, dll_len, dll_name)
+    except Exception as error:
+        if os.environ.get('EXETOPS1_DEBUG') == '1':
+            print('DLLMAIN_FAILED %s: %s: %s' % (dll_name, type(error).__name__, error), file=sys.stderr)
 def dump_emulator_api_trace():
     if os.environ.get('EXETOPS1_DEBUG') == '1':
         ordered_calls = []
@@ -3905,6 +4058,12 @@ except Exception as error:
     dump_emulator_api_trace()
     pc = int(getattr(ql.arch.regs, 'arch_pc', 0))
     print(f'QILING_EMULATION_FAILED at 0x{pc:x}: {type(error).__name__}: {error}', file=sys.stderr)
+    if os.environ.get('EXETOPS1_DEBUG') == '1':
+        try:
+            code_start = max(0, pc - 16)
+            print('QILING_PC_BYTES at 0x%x: %s' % (code_start, bytes(ql.mem.read(code_start, 32)).hex()), file=sys.stderr)
+        except Exception:
+            pass
     sys.exit(1)
 sys.exit(int(getattr(ql.os, 'exit_code', 0)) & 0xff)
 '@
@@ -4219,10 +4378,10 @@ $pythonRuntimeParts = [string]$pythonRuntime -split ','
 if ($pythonRuntimeParts.Count -ne 2 -or [version]$pythonRuntimeParts[0] -lt [version]'3.10' -or [int]$pythonRuntimeParts[1] -ne 64) {
     throw 'Native PE emulation requires 64-bit Python 3.10 or newer.'
 }
-$supportRoot = Join-Path $env:LOCALAPPDATA 'ExeToPs1\Qiling-1.4.6'
+$supportRoot = Join-Path $env:LOCALAPPDATA 'ExeToPs1\Qiling-1.4.11'
 if (-not (Test-Path -LiteralPath (Join-Path $supportRoot 'qiling\__init__.py'))) {
     New-Item -ItemType Directory -Path $supportRoot -Force | Out-Null
-    & $pythonCommand.Source -m pip install --disable-pip-version-check --target $supportRoot 'qiling==1.4.6'
+    & $pythonCommand.Source -m pip install --disable-pip-version-check --target $supportRoot 'https://github.com/qilingframework/qiling/archive/refs/tags/v1.4.11.zip'
     if ($LASTEXITCODE -ne 0) { throw 'Could not install the Qiling emulator dependency with pip.' }
 }
 $previousPythonPath = $env:PYTHONPATH
