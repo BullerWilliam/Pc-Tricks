@@ -3342,16 +3342,22 @@ registry.RegistryManager = EmptyRegistry
 from qiling import Qiling
 from qiling.const import QL_ARCH, QL_OS, QL_STOP, QL_VERBOSE
 from qiling.os.const import BOOL, DWORD, HANDLE, INT, POINTER, UINT, WSTRING
-from qiling.os.windows.api import LPDWORD, LPVOID, LPWSTR, ULONG, SIZE_T
+from qiling.os.windows.api import LPDWORD, LPVOID, LPWSTR, ULONG, ULONGLONG, SIZE_T
 from qiling.os.windows.const import STD_ERROR_HANDLE, STD_OUTPUT_HANDLE
 from qiling.os.windows.fncc import CDECL, STDCALL, winsdkapi
+from unicorn import UC_HOOK_INSN_INVALID, UC_HOOK_MEM_INVALID
+from unicorn import x86_const as unicorn_x86
+from capstone import Cs, CS_ARCH_X86, CS_MODE_32, CS_MODE_64
+from capstone.x86_const import X86_OP_REG, X86_OP_MEM, X86_OP_IMM
 
 target = sys.argv[1]
 rootfs = sys.argv[2]
 arch = QL_ARCH.X8664 if sys.argv[3] == 'x64' else QL_ARCH.X86
 host_system_dir = sys.argv[4]
 source_dir = sys.argv[5]
-program_args = sys.argv[6:]
+original_filename = os.path.basename(sys.argv[6]) if len(sys.argv) > 6 else ''
+ui_language = sys.argv[7] if len(sys.argv) > 7 else 'en-US'
+program_args = sys.argv[8:]
 guest_system_dir = os.path.join(rootfs, 'Windows', 'System32')
 guest_program_dir = os.path.dirname(target)
 os.makedirs(guest_system_dir, exist_ok=True)
@@ -3530,6 +3536,113 @@ Process.call_dll_entrypoint = defer_dll_entrypoint
 
 ql = Qiling([target] + program_args, rootfs=rootfs, ostype=QL_OS.WINDOWS,
             archtype=arch, verbose=QL_VERBOSE.OFF, stop=QL_STOP.EXIT_TRAP)
+avx_disassembler = Cs(CS_ARCH_X86, CS_MODE_64 if arch == QL_ARCH.X8664 else CS_MODE_32)
+avx_disassembler.detail = True
+def emulate_decoder_missing_avx(uc, user_data):
+    pc = int(uc.reg_read(unicorn_x86.UC_X86_REG_RIP if arch == QL_ARCH.X8664
+                         else unicorn_x86.UC_X86_REG_EIP))
+    try:
+        raw = bytes(ql.mem.read(pc, 15))
+        instruction = next(avx_disassembler.disasm(raw, pc, count=1), None)
+        if instruction is None:
+            return False
+        mnemonic = instruction.mnemonic.lower()
+        if mnemonic == 'vinsertf128' and len(instruction.operands) == 4:
+            destination, source, lane_source, immediate = instruction.operands
+            if (destination.type != X86_OP_REG or source.type != X86_OP_REG
+                    or lane_source.type != X86_OP_REG or immediate.type != X86_OP_IMM):
+                return False
+            dest_name = instruction.reg_name(destination.reg).upper()
+            source_name = instruction.reg_name(source.reg).upper()
+            lane_name = instruction.reg_name(lane_source.reg).upper()
+            dest_reg = getattr(unicorn_x86, 'UC_X86_REG_' + dest_name)
+            source_reg = getattr(unicorn_x86, 'UC_X86_REG_' + source_name)
+            lane_reg = getattr(unicorn_x86, 'UC_X86_REG_' + lane_name)
+            mask128 = (1 << 128) - 1
+            result = int(uc.reg_read(source_reg)) & ((1 << 256) - 1)
+            selected_lane = int(uc.reg_read(lane_reg)) & mask128
+            if int(immediate.imm) & 1:
+                selected_lane = (int(uc.reg_read(lane_reg)) >> 128) & mask128
+            destination_lane = (int(immediate.imm) >> 1) & 1
+            lane_mask = mask128 << (destination_lane * 128)
+            result = (result & ~lane_mask) | (selected_lane << (destination_lane * 128))
+            uc.reg_write(dest_reg, result)
+        elif mnemonic == 'vzeroupper':
+            for index in range(16):
+                try:
+                    ymm = getattr(unicorn_x86, 'UC_X86_REG_YMM%d' % index)
+                    uc.reg_write(ymm, int(uc.reg_read(ymm)) & ((1 << 128) - 1))
+                except AttributeError:
+                    break
+        elif mnemonic in ('vmovups', 'vmovaps', 'vmovdqu', 'vmovdqa',
+                          'vmovntps', 'vmovntdq') and len(instruction.operands) == 2:
+            destination, source = instruction.operands
+            width = int(destination.size)
+            if width not in (16, 32):
+                return False
+            if source.type == X86_OP_REG:
+                source_reg = getattr(unicorn_x86, 'UC_X86_REG_' + instruction.reg_name(source.reg).upper())
+                value = int(uc.reg_read(source_reg)) & ((1 << (width * 8)) - 1)
+            elif source.type == X86_OP_MEM:
+                mem = source.mem
+                base_name = instruction.reg_name(mem.base).upper() if mem.base else ''
+                index_name = instruction.reg_name(mem.index).upper() if mem.index else ''
+                pc_name = 'RIP' if arch == QL_ARCH.X8664 else 'EIP'
+                address = int(mem.disp)
+                if mem.base:
+                    address += int(uc.reg_read(getattr(unicorn_x86, 'UC_X86_REG_' + base_name)))
+                if mem.index:
+                    address += int(uc.reg_read(getattr(unicorn_x86, 'UC_X86_REG_' + index_name))) * int(mem.scale)
+                if base_name == pc_name:
+                    address += instruction.address + instruction.size - int(uc.reg_read(getattr(unicorn_x86, 'UC_X86_REG_' + pc_name)))
+                value = int.from_bytes(bytes(uc.mem_read(address, width)), 'little')
+            else:
+                return False
+            if destination.type == X86_OP_REG:
+                dest_name = instruction.reg_name(destination.reg).upper()
+                dest_reg = getattr(unicorn_x86, 'UC_X86_REG_' + dest_name)
+                uc.reg_write(dest_reg, value)
+                if width == 16 and dest_name.startswith('XMM'):
+                    upper_name = 'YMM' + dest_name[3:]
+                    upper_reg = getattr(unicorn_x86, 'UC_X86_REG_' + upper_name, None)
+                    if upper_reg is not None:
+                        uc.reg_write(upper_reg, value)
+            elif destination.type == X86_OP_MEM:
+                mem = destination.mem
+                base_name = instruction.reg_name(mem.base).upper() if mem.base else ''
+                index_name = instruction.reg_name(mem.index).upper() if mem.index else ''
+                pc_name = 'RIP' if arch == QL_ARCH.X8664 else 'EIP'
+                address = int(mem.disp)
+                if mem.base:
+                    address += int(uc.reg_read(getattr(unicorn_x86, 'UC_X86_REG_' + base_name)))
+                if mem.index:
+                    address += int(uc.reg_read(getattr(unicorn_x86, 'UC_X86_REG_' + index_name))) * int(mem.scale)
+                if base_name == pc_name:
+                    address += instruction.address + instruction.size - int(uc.reg_read(getattr(unicorn_x86, 'UC_X86_REG_' + pc_name)))
+                uc.mem_write(address, value.to_bytes(width, 'little'))
+            else:
+                return False
+        else:
+            return False
+        pc_reg = unicorn_x86.UC_X86_REG_RIP if arch == QL_ARCH.X8664 else unicorn_x86.UC_X86_REG_EIP
+        uc.reg_write(pc_reg, pc + instruction.size)
+        if os.environ.get('EXETOPS1_DEBUG') == '1':
+            print('AVX_EMULATED %s at 0x%x' % (mnemonic, pc), file=sys.stderr)
+        return True
+    except Exception as error:
+        if os.environ.get('EXETOPS1_DEBUG') == '1':
+            print('AVX_EMULATION_SKIPPED at 0x%x: %s' % (pc, error), file=sys.stderr)
+        return False
+ql.uc.hook_add(UC_HOOK_INSN_INVALID, emulate_decoder_missing_avx)
+def report_invalid_guest_memory(uc, access, address, size, value, user_data):
+    if os.environ.get('EXETOPS1_DEBUG') == '1':
+        pc_reg = unicorn_x86.UC_X86_REG_RIP if arch == QL_ARCH.X8664 else unicorn_x86.UC_X86_REG_EIP
+        names = ('RAX', 'RBX', 'RCX', 'RDX', 'RSI', 'RDI', 'RSP', 'RBP') if arch == QL_ARCH.X8664 else ('EAX', 'EBX', 'ECX', 'EDX', 'ESI', 'EDI', 'ESP', 'EBP')
+        registers = {name: '0x%x' % int(uc.reg_read(getattr(unicorn_x86, 'UC_X86_REG_' + name))) for name in names}
+        print('INVALID_GUEST_MEMORY access=%d address=0x%x size=%d pc=0x%x regs=%r' %
+              (access, address, size, int(uc.reg_read(pc_reg)), registers), file=sys.stderr)
+    return False
+ql.uc.hook_add(UC_HOOK_MEM_INVALID, report_invalid_guest_memory)
 host_username = os.environ.get('USERNAME') or str(ql.os.username)
 host_domain = os.environ.get('USERDOMAIN') or socket.gethostname()
 try:
@@ -3555,6 +3668,106 @@ def emulate_terminate_process(ql, address, params):
     ql.emu_stop()
     return 1
 ql.os.set_api('TerminateProcess', emulate_terminate_process)
+def verify_guest_windows_version(ql, version_info, type_mask, condition_mask):
+    version_info = int(version_info)
+    type_mask = int(type_mask) & 0xffffffff
+    condition_mask = int(condition_mask) & 0xffffffffffffffff
+    os_section = 'OS64' if ql.arch.pointersize == 8 else 'OS32'
+    try:
+        profile = ql.os.profile
+        current = {
+            1: int(profile.getint(os_section, 'minorVersion', fallback=0)),
+            2: int(profile.getint(os_section, 'majorVersion', fallback=10)),
+            3: int(profile.getint(os_section, 'buildNumber', fallback=22621)),
+            4: 2,
+            5: int(profile.getint(os_section, 'VER_SERVICEPACKMINOR', fallback=0)),
+            6: int(profile.getint(os_section, 'VER_SERVICEPACKMAJOR', fallback=0)),
+            7: int(profile.getint(os_section, 'suiteMask', fallback=0)),
+            8: int(profile.getint(os_section, 'productType', fallback=1)),
+        }
+        offsets = {1: (8, 4), 2: (4, 4), 3: (12, 4), 4: (16, 4),
+                   5: (278, 2), 6: (276, 2), 7: (280, 2), 8: (282, 1)}
+        version_fields = set()
+        major_requested = bool(type_mask & (1 << 1))
+        minor_requested = bool(type_mask & (1 << 0))
+        major_condition = (condition_mask >> 3) & 7
+        minor_condition = condition_mask & 7
+        if major_requested and minor_requested and major_condition == minor_condition:
+            requested_major = ql.mem.read_ptr(version_info + offsets[2][0], offsets[2][1])
+            requested_minor = ql.mem.read_ptr(version_info + offsets[1][0], offsets[1][1])
+            actual_version = (current[2], current[1])
+            requested_version = (requested_major, requested_minor)
+            if major_condition == 1:
+                version_matches = actual_version == requested_version
+            elif major_condition == 2:
+                version_matches = actual_version > requested_version
+            elif major_condition == 3:
+                version_matches = actual_version >= requested_version
+            elif major_condition == 4:
+                version_matches = actual_version < requested_version
+            elif major_condition == 5:
+                version_matches = actual_version <= requested_version
+            else:
+                version_matches = False
+            if os.environ.get('EXETOPS1_DEBUG') == '1':
+                print('VERSION_PAIR requested=%d.%d actual=%d.%d condition=%d match=%s' %
+                      (requested_major, requested_minor, current[2], current[1],
+                       major_condition, version_matches), file=sys.stderr)
+            if not version_matches:
+                return False
+            version_fields = {1, 2}
+        for field_bit, (offset, width) in offsets.items():
+            if not (type_mask & (1 << (field_bit - 1))):
+                continue
+            if field_bit in version_fields:
+                continue
+            requested = ql.mem.read_ptr(version_info + offset, width)
+            condition = (condition_mask >> ((field_bit - 1) * 3)) & 7
+            actual = current[field_bit]
+            if condition == 1:
+                matches = actual == requested
+            elif condition == 2:
+                matches = actual > requested
+            elif condition == 3:
+                matches = actual >= requested
+            elif condition == 4:
+                matches = actual < requested
+            elif condition == 5:
+                matches = actual <= requested
+            elif condition == 6:
+                matches = (actual & requested) == requested
+            elif condition == 7:
+                matches = (actual & requested) != 0
+            else:
+                if os.environ.get('EXETOPS1_DEBUG') == '1':
+                    print('VERSION_CHECK_INVALID bit=%d type=0x%x mask=0x%x requested=%d actual=%d' %
+                          (field_bit, type_mask, condition_mask, requested, actual), file=sys.stderr)
+                return False
+            if os.environ.get('EXETOPS1_DEBUG') == '1':
+                print('VERSION_CHECK bit=%d requested=%d actual=%d condition=%d match=%s' %
+                      (field_bit, requested, actual, condition, matches), file=sys.stderr)
+            if not matches:
+                return False
+        return True
+    except Exception:
+        return False
+@winsdkapi(cc=STDCALL, params={
+    'VersionInfo': LPVOID, 'TypeMask': ULONG, 'ConditionMask': ULONGLONG
+})
+def emulate_rtl_verify_version_info(ql, address, params):
+    if verify_guest_windows_version(ql, params['VersionInfo'], params['TypeMask'], params['ConditionMask']):
+        return 0
+    return 0xC0000059
+ql.os.set_api('RtlVerifyVersionInfo', emulate_rtl_verify_version_info)
+@winsdkapi(cc=STDCALL, params={
+    'lpVersionInformation': LPVOID, 'dwTypeMask': DWORD, 'dwlConditionMask': ULONGLONG
+})
+def emulate_verify_version_info_w(ql, address, params):
+    if verify_guest_windows_version(ql, params['lpVersionInformation'], params['dwTypeMask'], params['dwlConditionMask']):
+        return 1
+    ql.os.last_error = 1150
+    return 0
+ql.os.set_api('VerifyVersionInfoW', emulate_verify_version_info_w)
 @winsdkapi(cc=STDCALL, params={'name': LPWSTR, 'namelen': INT})
 def emulate_gethostname(ql, address, params):
     name = params['name']
@@ -3583,6 +3796,9 @@ def emulate_crt_write(ql, address, params):
     data = ql.mem.read(params['buffer'], count)
     stream = ql.os.stdout if fd == 1 else ql.os.stderr
     stream.write(bytes(data))
+    host_stream = sys.stdout if fd == 1 else sys.stderr
+    host_stream.buffer.write(bytes(data))
+    host_stream.flush()
     return count
 ql.os.set_api('_write', emulate_crt_write)
 crt_file_size = 48 if ql.arch.pointersize == 8 else 32
@@ -3670,8 +3886,13 @@ def emulate_write_console_w(ql, address, params):
     count = max(0, min(int(params['nNumberOfCharsToWrite']), 1024 * 1024))
     data = ql.mem.read(params['lpBuffer'], count * 2)
     text = data.decode('utf-16le', errors='replace')
+    if os.environ.get('EXETOPS1_DEBUG') == '1':
+        print('CONSOLE_WRITE handle=0x%x count=%d text=%r' % (handle, count, text), file=sys.stderr)
     stream = ql.os.stdout if handle == STD_OUTPUT_HANDLE else ql.os.stderr
     stream.write(text.encode('utf-8'))
+    host_stream = sys.stdout if handle == STD_OUTPUT_HANDLE else sys.stderr
+    host_stream.write(text)
+    host_stream.flush()
     if params['lpNumberOfCharsWritten']:
         ql.mem.write_ptr(params['lpNumberOfCharsWritten'], count, 4)
     return 1
@@ -3694,6 +3915,9 @@ def emulate_write_file(ql, address, params):
     if raw_handle in (STD_OUTPUT_HANDLE, STD_ERROR_HANDLE):
         stream = ql.os.stdout if raw_handle == STD_OUTPUT_HANDLE else ql.os.stderr
         stream.write(data)
+        host_stream = sys.stdout if raw_handle == STD_OUTPUT_HANDLE else sys.stderr
+        host_stream.buffer.write(data)
+        host_stream.flush()
         if ql.os.stats:
             ql.os.stats.log_string(data.decode('utf-8', errors='replace'))
         written = count
@@ -3815,36 +4039,73 @@ def read_pe_string_resource(ql, module_handle, string_id):
             image = ql.loader.images[0] if ql.loader.images else None
         if image is None:
             return None
-        pe = pefile.PE(image.path, fast_load=False)
-        try:
-            resources = getattr(pe, 'DIRECTORY_ENTRY_RESOURCE', None)
-            if resources is None:
-                return None
-            block_id = (int(string_id) >> 4) + 1
-            slot = int(string_id) & 15
-            for type_entry in resources.entries:
-                if type_entry.id != 6 or not type_entry.directory:
-                    continue
-                for block_entry in type_entry.directory.entries:
-                    if block_entry.id != block_id or not block_entry.directory:
+        def read_string_from_path(path):
+            pe = pefile.PE(path, fast_load=False)
+            try:
+                resources = getattr(pe, 'DIRECTORY_ENTRY_RESOURCE', None)
+                if resources is None:
+                    return None
+                block_id = (int(string_id) >> 4) + 1
+                slot = int(string_id) & 15
+                for type_entry in resources.entries:
+                    if type_entry.id != 6 or not type_entry.directory:
                         continue
-                    for language_entry in block_entry.directory.entries:
-                        data_entry = language_entry.data.struct
-                        raw = pe.get_data(data_entry.OffsetToData, data_entry.Size)
-                        offset = 0
-                        for index in range(16):
-                            if offset + 2 > len(raw):
-                                return None
-                            length = int.from_bytes(raw[offset:offset + 2], 'little')
-                            offset += 2
-                            size = length * 2
-                            if offset + size > len(raw):
-                                return None
-                            if index == slot:
-                                return raw[offset:offset + size].decode('utf-16le', errors='replace')
-                            offset += size
-        finally:
-            pe.close()
+                    for block_entry in type_entry.directory.entries:
+                        if block_entry.id != block_id or not block_entry.directory:
+                            continue
+                        for language_entry in block_entry.directory.entries:
+                            data_entry = language_entry.data.struct
+                            raw = pe.get_data(data_entry.OffsetToData, data_entry.Size)
+                            offset = 0
+                            for index in range(16):
+                                if offset + 2 > len(raw):
+                                    return None
+                                length = int.from_bytes(raw[offset:offset + 2], 'little')
+                                offset += 2
+                                size = length * 2
+                                if offset + size > len(raw):
+                                    return None
+                                if index == slot:
+                                    return raw[offset:offset + size].decode('utf-16le', errors='replace')
+                                offset += size
+            finally:
+                pe.close()
+            return None
+        image_path = os.path.abspath(image.path)
+        value = read_string_from_path(image_path)
+        if value is not None:
+            return value
+        resource_names = []
+        for name in (os.path.basename(image_path), original_filename):
+            if name and name.casefold() not in [n.casefold() for n in resource_names]:
+                resource_names.append(name)
+        languages = []
+        for language in (ui_language, ui_language.split('-')[0], 'en-US', 'en'):
+            if language and language.casefold() not in [n.casefold() for n in languages]:
+                languages.append(language)
+        resource_paths = []
+        for directory in (source_dir, host_system_dir):
+            if not directory:
+                continue
+            for resource_name in resource_names:
+                for language in languages:
+                    resource_paths.append(os.path.join(directory, language, resource_name + '.mui'))
+                resource_paths.append(os.path.join(directory, resource_name + '.mui'))
+        for resource_path in resource_paths:
+            normalized_path = os.path.abspath(resource_path)
+            if '(m)' in normalized_path.casefold() or os.path.basename(normalized_path).casefold() == 'aiprompts.txt':
+                continue
+            if not os.path.isfile(normalized_path):
+                continue
+            try:
+                value = read_string_from_path(normalized_path)
+                if value is not None:
+                    if os.environ.get('EXETOPS1_DEBUG') == '1':
+                        print('STRING_RESOURCE_MUI %s id=%d' %
+                              (normalized_path, int(string_id)), file=sys.stderr)
+                    return value
+            except Exception:
+                pass
     except Exception:
         return None
     return None
@@ -3854,6 +4115,9 @@ def read_pe_string_resource(ql, module_handle, string_id):
 def emulate_load_string_w(ql, address, params):
     value = read_pe_string_resource(ql, params['hInstance'], params['uID'])
     if value is None:
+        if os.environ.get('EXETOPS1_DEBUG') == '1':
+            print('STRING_RESOURCE_MISSING module=0x%x id=%d' %
+                  (int(params['hInstance']), int(params['uID'])), file=sys.stderr)
         ql.os.last_error = 1813
         return 0
     count = max(0, int(params['cchBufferMax']))
@@ -4128,6 +4392,7 @@ foreach ($inputPath in $Path) {
             Signature = $signatureStatus
             FileVersion = $version.FileVersion
             ProductName = $version.ProductName
+            OriginalFilename = $version.OriginalFilename
             AsciiRuns = $asciiCount
             Utf16Runs = $unicodeCount
             TranslationSucceeded = $translationSucceeded
@@ -4411,12 +4676,13 @@ try {
         $decompressor.Dispose()
         $compressedStream.Dispose()
     }
-    if ((Get-FileHash -LiteralPath $emulatedExePath -Algorithm SHA256).Hash -ne [string]$script:ExeReport.SHA256) {
+    $payloadSha256 = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([IO.File]::ReadAllBytes($emulatedExePath))).Replace('-', '')
+    if ($payloadSha256 -ne [string]$script:ExeReport.SHA256) {
         throw 'The embedded EXE payload failed its SHA-256 integrity check.'
     }
     [IO.File]::WriteAllText($runnerPath, $pythonRunner, (New-Object Text.UTF8Encoding($false)))
     $sourceDirectory = [IO.Path]::GetDirectoryName($exePath)
-    $pythonArguments = @($runnerPath, $emulatedExePath, $tempRoot, [string]$script:ExeReport.Architecture, $systemDllDirectory, $sourceDirectory) + @($ProgramArguments)
+    $pythonArguments = @($runnerPath, $emulatedExePath, $tempRoot, [string]$script:ExeReport.Architecture, $systemDllDirectory, $sourceDirectory, [string]$script:ExeReport.OriginalFilename, [Globalization.CultureInfo]::CurrentUICulture.Name) + @($ProgramArguments)
     & $pythonCommand.Source @pythonArguments
     $emulatedExitCode = [int]$LASTEXITCODE
 }
